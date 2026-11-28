@@ -770,33 +770,16 @@ fn usage_bar(ui: &mut egui::Ui, used: f32, saved: f32) {
     p.rect_filled(seg(used), 3.0, used_color);
 }
 
-/// A stripe gliding back and forth while a pass runs: there's no total to show a percentage of.
-/// It eases at both ends and fades out at its edges.
+/// A moving stripe while a pass runs: there's no total to show a percentage of.
 fn activity_bar(ui: &mut egui::Ui) {
     ui.add_space(4.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 2.0, pal().track);
-    let t = ui.input(|i| i.time) as f32;
-    let phase = (t * 0.45).fract();
-    let swing = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-    let w = rect.width() * 0.3;
-    let x0 = rect.left() + (rect.width() - w) * swing;
-    let (c, clear) = (pal().mark, pal().mark.gamma_multiply(0.0));
-    let fade = w * 0.35;
-    let band = |a: f32, b: f32, ca: Color32, cb: Color32| {
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(pos2(a, rect.top()), ca);
-        mesh.colored_vertex(pos2(b, rect.top()), cb);
-        mesh.colored_vertex(pos2(b, rect.bottom()), cb);
-        mesh.colored_vertex(pos2(a, rect.bottom()), ca);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        p.add(mesh);
-    };
-    band(x0, x0 + fade, clear, c);
-    band(x0 + fade, x0 + w - fade, c, c);
-    band(x0 + w - fade, x0 + w, c, clear);
+    ui.painter().rect_filled(rect, 2.0, pal().track);
+    let t = (ui.input(|i| i.time) * 0.6).fract() as f32;
+    let w = rect.width() * 0.25;
+    let x0 = rect.left() + (rect.width() + w) * t - w;
+    let seg = egui::Rect::from_min_max(pos2(x0.max(rect.left()), rect.top()), pos2((x0 + w).min(rect.right()), rect.bottom()));
+    ui.painter().rect_filled(seg, 2.0, pal().accent);
 }
 
 fn stat(ui: &mut egui::Ui, value: &str, label: &str, color: Color32) {
