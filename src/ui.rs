@@ -26,7 +26,7 @@ pub struct Palette {
     weak: Color32,
     accent: Color32,
     accent_dark: Color32,
-    /// The title, drive letters and the Compactinate button.
+    /// The title, drive letters, checkboxes and the Compactinate button.
     mark: Color32,
     mark_dark: Color32,
     used: Color32,
@@ -47,11 +47,14 @@ pub const SCHEMES: [(&str, Palette); 4] = [
         accent: hex(0x3ec1ae), accent_dark: hex(0x0c2a26), mark: hex(0x3ec1ae), mark_dark: hex(0x0c2a26), used: hex(0x3ec1ae), saved: hex(0xa6e8c8),
         schedule: hex(0xc39bf0), schedule_dark: hex(0x241a36), warn: hex(0xf0a46a),
     }),
+    // Ocean, matched: every accent shares one lightness and saturation (OKLCH L 0.74-0.84, C 0.11-0.14)
+    // and only the hue changes per role; the backgrounds are one navy hue at different depths.
     ("ocean", Palette {
-        bg: hex(0x10151d), card: hex(0x172030), edge: hex(0x22304a), track: hex(0x1c2840),
-        text: hex(0xe3ebf7), weak: hex(0x8da0bd),
-        accent: hex(0x5aa9ff), accent_dark: hex(0x0c2142), mark: hex(0x3ec1ae), mark_dark: hex(0x0c2a26), used: hex(0x3a6fc4), saved: hex(0x7fe0f0),
-        schedule: hex(0x9f8cf0), schedule_dark: hex(0x1e143d), warn: hex(0xf3c46b),
+        bg: hex(0x0a1018), card: hex(0x111924), edge: hex(0x202938), track: hex(0x1a2330),
+        text: hex(0xe6ecf3), weak: hex(0x939fb1),
+        accent: hex(0x70adfb), accent_dark: hex(0x0e2440), mark: hex(0x3ed1bd), mark_dark: hex(0x042d28),
+        used: hex(0x4780d2), saved: hex(0x68def4),
+        schedule: hex(0xb199f4), schedule_dark: hex(0x271b42), warn: hex(0xefb062),
     }),
     ("emerald", Palette {
         bg: hex(0x111712), card: hex(0x19221b), edge: hex(0x26342a), track: hex(0x1f2b22),
@@ -723,12 +726,12 @@ fn check(ui: &mut egui::Ui, tick: Tick, enabled: bool) -> egui::Response {
     let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0));
     let hover = resp.hovered() && enabled;
     if tick == Tick::Off {
-        p.rect(r, 5.0, pal().card, Stroke::new(1.5, if hover { pal().accent } else { pal().weak }), StrokeKind::Inside);
+        p.rect(r, 5.0, pal().card, Stroke::new(1.5, if hover { pal().mark } else { pal().weak }), StrokeKind::Inside);
     } else {
-        let fill = if enabled { pal().accent } else { pal().accent.gamma_multiply(0.5) };
+        let fill = if enabled { pal().mark } else { pal().mark.gamma_multiply(0.5) };
         p.rect_filled(r, 5.0, fill);
         let c = r.center();
-        let s = Stroke::new(2.2, pal().accent_dark);
+        let s = Stroke::new(2.2, pal().mark_dark);
         if tick == Tick::On {
             p.line_segment([pos2(c.x - 5.0, c.y + 0.5), pos2(c.x - 1.5, c.y + 4.0)], s);
             p.line_segment([pos2(c.x - 1.5, c.y + 4.0), pos2(c.x + 5.0, c.y - 3.5)], s);
