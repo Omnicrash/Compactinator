@@ -101,8 +101,8 @@ pub fn use_scheme(name: &str) {
 /// Screens here are 1920 wide; the preview fills that and is captured in scrolled slices.
 const PREVIEW_ZOOM: f32 = 4.8;
 /// The drives and controls column, and the progress column next to it during and after a pass.
-const LEFT_WIDTH: f32 = 564.0;
-const RIGHT_WIDTH: f32 = 340.0;
+const LEFT_WIDTH: f32 = 470.0;
+const RIGHT_WIDTH: f32 = 470.0;
 const COLUMN_GAP: f32 = 16.0;
 /// The margin around the content, on each side.
 const MARGIN: f32 = 18.0;
@@ -601,30 +601,33 @@ impl App {
             } else if big_button(ui, "Compactinate", pal().mark, !self.picks.is_empty()).clicked() {
                 self.start();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Off, or how often the scheduled pass may run. Right to left, so listed in reverse.
-                let current = self.scheduled.then_some(self.config.frequency);
-                let mut pick = current;
-                for (label, value) in [
-                    ("Monthly", Some(Frequency::Monthly)),
-                    ("Weekly", Some(Frequency::Weekly)),
-                    ("Daily", Some(Frequency::Daily)),
-                    ("Off", None),
-                ] {
-                    if segment(ui, label, current == value, value.is_some()).clicked() {
-                        pick = value;
-                    }
+        });
+
+        // Off, or how often the scheduled pass may run: a line of its own under the button.
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Auto-compress").color(pal().schedule));
+            ui.add_space(4.0);
+            let current = self.scheduled.then_some(self.config.frequency);
+            let mut pick = current;
+            for (label, value) in [
+                ("Off", None),
+                ("Daily", Some(Frequency::Daily)),
+                ("Weekly", Some(Frequency::Weekly)),
+                ("Monthly", Some(Frequency::Monthly)),
+            ] {
+                if segment(ui, label, current == value, value.is_some()).clicked() {
+                    pick = value;
                 }
-                if pick != current {
-                    if let Some(f) = pick {
-                        self.config.frequency = f;
-                    }
-                    task_changed = pick.is_some() != self.scheduled;
-                    self.scheduled = pick.is_some();
-                    changed = true;
+            }
+            if pick != current {
+                if let Some(f) = pick {
+                    self.config.frequency = f;
                 }
-                ui.label(RichText::new("Auto-compress").color(pal().schedule));
-            });
+                task_changed = pick.is_some() != self.scheduled;
+                self.scheduled = pick.is_some();
+                changed = true;
+            }
         });
 
         ui.add_space(6.0);
