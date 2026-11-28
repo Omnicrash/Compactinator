@@ -115,7 +115,7 @@ pub fn run(preview: Option<Preview>) {
         viewport: egui::ViewportBuilder::default()
             .with_title("Compactinator")
             .with_inner_size(size)
-            .with_min_inner_size([460.0, 420.0]),
+            .with_min_inner_size([460.0, 200.0]),
         ..Default::default()
     };
     let r = eframe::run_native(
@@ -204,6 +204,8 @@ struct App {
     stats: std::collections::HashMap<String, RootStats>,
     preview: Option<Preview>,
     capture: Capture,
+    /// The height last asked of the window, so it isn't asked again every frame.
+    fitted: Option<f32>,
 }
 
 /// Preview only: the scroll positions still to capture and the slices taken so far.
@@ -240,6 +242,7 @@ impl App {
             stats: crate::store::load_stats(),
             preview: None,
             capture: Capture::default(),
+            fitted: None,
         }
     }
 
@@ -281,6 +284,7 @@ impl App {
             .into(),
             preview,
             capture: Capture::default(),
+            fitted: None,
         }
     }
 
@@ -543,11 +547,25 @@ impl eframe::App for App {
             .inner;
         if self.preview.is_some() {
             self.capture(ui.ctx(), out.state.clamped_offset(), out.inner_rect.size(), out.content_size);
+        } else {
+            self.fit_height(ui.ctx(), out.content_size.y);
         }
     }
 }
 
 impl App {
+    /// Sizes the window to its content, so there's no empty space below it. Runs every frame, so
+    /// the window grows when the progress card appears.
+    fn fit_height(&mut self, ctx: &egui::Context, content: f32) {
+        let Some(inner) = ctx.input(|i| i.viewport().inner_rect) else { return };
+        let monitor = ctx.input(|i| i.viewport().monitor_size).map_or(f32::MAX, |m| m.y - 80.0);
+        let want = content.min(monitor).round();
+        if (inner.height() - want).abs() > 1.0 && self.fitted != Some(want) {
+            self.fitted = Some(want);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(inner.width(), want)));
+        }
+    }
+
     /// Preview only: screenshots the window at each scroll position, then stitches the slices.
     /// A screenshot shows a later frame, so the position only moves once the shot has arrived,
     /// and each slice is placed where the scroll area actually was.
