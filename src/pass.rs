@@ -20,6 +20,8 @@ pub struct Progress {
     pub checked: AtomicU64,
     pub compressed: AtomicU64,
     pub saved: AtomicU64,
+    /// What this pass saved so far per target folder (lowercase path), so drive bars can grow live.
+    pub saved_by_root: Mutex<std::collections::HashMap<String, u64>>,
     pub error_count: AtomicU64,
     pub errors: Mutex<Vec<String>>,
     /// Per worker, the file it's on and that file's size; `None` while it waits for the next one.
@@ -39,10 +41,17 @@ pub struct Snapshot {
     pub error_count: u64,
     pub errors: Vec<String>,
     pub working: Vec<(String, u64)>,
+    #[serde(default)]
+    pub saved_by_root: std::collections::HashMap<String, u64>,
     pub done: bool,
 }
 
 impl Progress {
+    pub fn add_saved(&self, root: &str, bytes: u64) {
+        self.saved.fetch_add(bytes, Relaxed);
+        *self.saved_by_root.lock().unwrap().entry(root.to_string()).or_default() += bytes;
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             checked: self.checked.load(Relaxed),
@@ -51,6 +60,7 @@ impl Progress {
             error_count: self.error_count.load(Relaxed),
             errors: self.errors.lock().unwrap().clone(),
             working: self.working.lock().unwrap().iter().flatten().cloned().collect(),
+            saved_by_root: self.saved_by_root.lock().unwrap().clone(),
             done: self.done.load(Relaxed),
         }
     }
@@ -62,5 +72,6 @@ impl Progress {
         self.error_count.store(s.error_count, Relaxed);
         *self.errors.lock().unwrap() = s.errors.clone();
         *self.working.lock().unwrap() = s.working.iter().cloned().map(Some).collect();
+        *self.saved_by_root.lock().unwrap() = s.saved_by_root.clone();
     }
 }

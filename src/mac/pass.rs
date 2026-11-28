@@ -210,7 +210,7 @@ fn compress_batch(
         if super::is_compressed(&meta) {
             let on_disk = meta.blocks() * 512;
             progress.compressed.fetch_add(1, Relaxed);
-            progress.saved.fetch_add(job.size.saturating_sub(on_disk), Relaxed);
+            progress.add_saved(&roots[job.root], job.size.saturating_sub(on_disk));
             tally[job.root].0.fetch_add(on_disk, Relaxed);
             tally[job.root].1.fetch_add(job.size.saturating_sub(on_disk), Relaxed);
         }

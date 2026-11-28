@@ -230,6 +230,8 @@ struct App {
     surveys_running: bool,
     /// The finished pass's results have been picked up.
     pass_handled: bool,
+    /// When free space was last read, in egui seconds.
+    space_read_at: f64,
 }
 
 /// Preview only: the scroll positions still to capture and the slices taken so far.
@@ -272,6 +274,7 @@ impl App {
             surveys,
             surveys_running: true,
             pass_handled: false,
+            space_read_at: 0.0,
         }
     }
 
@@ -321,6 +324,7 @@ impl App {
             surveys: Default::default(),
             surveys_running: false,
             pass_handled: false,
+            space_read_at: 0.0,
         }
     }
 
@@ -332,9 +336,39 @@ impl App {
             let prefix = d.id.to_lowercase();
             return (self.stats.iter().filter(|(r, _)| r.starts_with(&prefix)).map(|(_, s)| s.saved).sum(), false);
         }
-        match self.surveys.get(&d.id) {
+        let (base, checking) = match self.surveys.get(&d.id) {
             Some(s) if s.running.load(Relaxed) => (cached.unwrap_or_else(|| s.saved.load(Relaxed)), true),
             _ => (cached.unwrap_or(0), false),
+        };
+        (base + self.live_saved(d), checking)
+    }
+
+    /// What the running pass has saved on a drive so far. A folder belongs to the drive with the
+    /// longest root it's under: on a Mac `/Volumes/X` rather than `/`.
+    fn live_saved(&self, d: &Drive) -> u64 {
+        let Some(p) = self.progress.as_ref().filter(|p| !p.done.load(Relaxed)) else { return 0 };
+        let by_root = p.saved_by_root.lock().unwrap();
+        by_root
+            .iter()
+            .filter(|(root, _)| {
+                self.drives.iter().filter(|o| root.starts_with(&o.stats_key())).max_by_key(|o| o.stats_key().len()).is_some_and(|o| o.id == d.id)
+            })
+            .map(|(_, saved)| *saved)
+            .sum()
+    }
+
+    /// During a pass, free space is read again every few seconds so the bars follow along.
+    fn refresh_space(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if now - self.space_read_at < 3.0 {
+            return;
+        }
+        self.space_read_at = now;
+        for fresh in scope::drives() {
+            if let Some(d) = self.drives.iter_mut().find(|d| d.id == fresh.id) {
+                d.size = fresh.size;
+                d.free = fresh.free;
+            }
         }
     }
 
@@ -568,6 +602,9 @@ impl App {
             if running {
                 // Every frame, so the moving stripe stays smooth; the numbers update with it.
                 ui.ctx().request_repaint();
+                if self.preview.is_none() {
+                    self.refresh_space(ui.ctx());
+                }
             } else if p.done.load(Relaxed) && self.preview.is_none() && !self.pass_handled {
                 // Once per pass: pick up its results and recheck the drives it went through.
                 self.pass_handled = true;

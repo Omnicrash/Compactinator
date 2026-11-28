@@ -143,7 +143,7 @@ fn handle(job: &Job, root: &str, tally: &(AtomicU64, AtomicU64), progress: &Prog
         Ok(Outcome::Compressed) => {
             progress.compressed.fetch_add(1, Relaxed);
             if let Some(on_disk) = wof::size_on_disk(&job.path) {
-                progress.saved.fetch_add(job.size.saturating_sub(on_disk), Relaxed);
+                progress.add_saved(root, job.size.saturating_sub(on_disk));
                 count(on_disk);
             }
         }
