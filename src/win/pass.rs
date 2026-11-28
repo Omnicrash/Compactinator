@@ -190,8 +190,12 @@ fn walk(
             if attrs & ATTR_REPARSE != 0 {
                 continue;
             }
+            let at_root = is_drive_root && dir == root;
             if meta.is_dir() {
-                if is_drive_root && dir == root && SKIPPED_ROOT_DIRS.iter().any(|n| entry.file_name().eq_ignore_ascii_case(n)) {
+                if at_root && SKIPPED_ROOT_DIRS.iter().any(|n| entry.file_name().eq_ignore_ascii_case(n)) {
+                    continue;
+                }
+                if at_root && on_system_drive && !super::drives::allowed_root_dir(&entry.file_name().to_string_lossy(), attrs) {
                     continue;
                 }
                 if SKIPPED_DIRS.iter().any(|n| entry.file_name().eq_ignore_ascii_case(n)) {
@@ -200,7 +204,8 @@ fn walk(
                 stack.push(entry.path());
                 continue;
             }
-            if is_drive_root && dir == root && SKIPPED_ROOT_FILES.iter().any(|n| entry.file_name().eq_ignore_ascii_case(n)) {
+            // On the Windows drive, nothing lying in the root itself: boot and paging files live there.
+            if at_root && (on_system_drive || SKIPPED_ROOT_FILES.iter().any(|n| entry.file_name().eq_ignore_ascii_case(n))) {
                 continue;
             }
             progress.checked.fetch_add(1, Relaxed);

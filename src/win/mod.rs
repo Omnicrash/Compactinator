@@ -9,7 +9,7 @@ pub mod wof;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-pub use drives::drives;
+pub use drives::{drives, system_path_allowed};
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};

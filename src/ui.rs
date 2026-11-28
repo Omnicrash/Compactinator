@@ -100,8 +100,12 @@ pub fn use_scheme(name: &str) {
 
 /// Screens here are 1920 wide; the preview fills that and is captured in scrolled slices.
 const PREVIEW_ZOOM: f32 = 4.8;
-/// The width the preview lays out at, in points, as the window opens by default.
-const PREVIEW_WIDTH: f32 = 600.0;
+/// The drives and controls column, and the progress column next to it during and after a pass.
+const LEFT_WIDTH: f32 = 564.0;
+const RIGHT_WIDTH: f32 = 340.0;
+const COLUMN_GAP: f32 = 16.0;
+/// The margin around the content, on each side.
+const MARGIN: f32 = 18.0;
 
 /// How many files in work the progress card shows at once; more scroll.
 const WORKING_LINES: usize = 6;
@@ -224,7 +228,7 @@ struct App {
     preview: Option<Preview>,
     capture: Capture,
     /// The height last asked of the window, so it isn't asked again every frame.
-    fitted: Option<f32>,
+    fitted: Option<Vec2>,
     /// Background checks of how compressed each drive already is.
     surveys: std::collections::HashMap<String, Arc<crate::survey::Survey>>,
     surveys_running: bool,
@@ -257,10 +261,11 @@ impl App {
         }
         let config = Config::load();
         let drives = scope::drives();
+        let picks = carry_over(&config.picks, &drives);
         let surveys = drives.iter().map(|d| (d.id.clone(), crate::survey::start(d.root.clone(), d.stats_key()))).collect();
         App {
             drives,
-            picks: config.picks.iter().cloned().collect(),
+            picks,
             config,
             scheduled,
             progress: None,
@@ -281,16 +286,13 @@ impl App {
     /// Made-up drives and a finished pass, for the design previews.
     fn sample(preview: Option<Preview>) -> Self {
         let gb = 1u64 << 30;
-        let folders = ["Program Files", "Program Files (x86)", "AppData", "Documents"]
-            .map(|l| scope::Folder { label: l.into(), paths: Vec::new() })
-            .to_vec();
         let drives = vec![
-            sample_drive('C', "", 930 * gb, 226 * gb, folders),
+            sample_drive('C', "", 930 * gb, 226 * gb, Vec::new()),
             sample_drive('D', "Data", 3726 * gb, 480 * gb, Vec::new()),
             sample_drive('E', "Games", 1863 * gb, 403 * gb, Vec::new()),
         ];
         let picks: HashSet<String> =
-            ["C:\\Program Files", "C:\\Program Files (x86)", "C:\\AppData", "D:\\"].map(String::from).into();
+            ["C:\\", "D:\\"].map(String::from).into();
         let p = Progress::default();
         p.checked.store(184_233, Relaxed);
         p.compressed.store(61_870, Relaxed);
@@ -337,7 +339,9 @@ impl App {
             return (self.stats.iter().filter(|(r, _)| r.starts_with(&prefix)).map(|(_, s)| s.saved).sum(), false);
         }
         let (base, checking) = match self.surveys.get(&d.id) {
-            Some(s) if s.running.load(Relaxed) => (cached.unwrap_or_else(|| s.saved.load(Relaxed)), true),
+            // With numbers from before, the check refreshes them quietly; "Checking" only shows for a
+            // drive there are no numbers for yet.
+            Some(s) if s.running.load(Relaxed) => (cached.unwrap_or_else(|| s.saved.load(Relaxed)), cached.is_none()),
             _ => (cached.unwrap_or(0), false),
         };
         (base + self.live_saved(d), checking)
@@ -525,7 +529,54 @@ impl App {
         });
     }
 
+    /// The drives and controls on the left; once a pass has started, its progress in a column on
+    /// the right, so the left side keeps its place and size.
     fn content(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(LEFT_WIDTH);
+                self.left_column(ui);
+            });
+            if self.progress.is_some() {
+                ui.add_space(COLUMN_GAP);
+                ui.vertical(|ui| {
+                    ui.set_width(RIGHT_WIDTH);
+                    self.progress_column(ui);
+                });
+            }
+        });
+    }
+
+    fn progress_column(&mut self, ui: &mut egui::Ui) {
+        let running = self.running();
+        if let Some(p) = self.progress.clone() {
+            self.progress_card(ui, &p, running);
+            if running {
+                // Every frame, so the moving stripe stays smooth; the numbers update with it.
+                ui.ctx().request_repaint();
+                if self.preview.is_none() {
+                    self.refresh_space(ui.ctx());
+                }
+            } else if p.done.load(Relaxed) && self.preview.is_none() && !self.pass_handled {
+                // Once per pass: pick up its results and recheck the drives it went through.
+                self.pass_handled = true;
+                self.last_run = LastRun::load();
+                self.stats = crate::store::load_stats();
+                // A pass that went through a whole drive measured exactly what it saves there. Check
+                // again only drives it covered in part: a stopped pass, folders only, or the
+                // Windows drive, whose own parts a pass leaves out.
+                let finished = !p.cancel.load(Relaxed);
+                for d in &self.drives {
+                    let whole = finished && !d.system && d.folders.is_empty();
+                    if self.tick_of(&Self::row_ids(d)) != Tick::Off && !whole {
+                        self.surveys.insert(d.id.clone(), crate::survey::start(d.root.clone(), d.stats_key()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn left_column(&mut self, ui: &mut egui::Ui) {
         let running = self.running();
 
         let mut changed = false;
@@ -596,28 +647,6 @@ impl App {
         }
         self.surveys_running = any_checking;
 
-        if let Some(p) = self.progress.clone() {
-            ui.add_space(10.0);
-            self.progress_card(ui, &p, running);
-            if running {
-                // Every frame, so the moving stripe stays smooth; the numbers update with it.
-                ui.ctx().request_repaint();
-                if self.preview.is_none() {
-                    self.refresh_space(ui.ctx());
-                }
-            } else if p.done.load(Relaxed) && self.preview.is_none() && !self.pass_handled {
-                // Once per pass: pick up its results and recheck the drives it went through.
-                self.pass_handled = true;
-                self.last_run = LastRun::load();
-                self.stats = crate::store::load_stats();
-                // Check the drives that were compressed again, so their bars catch up.
-                for d in &self.drives {
-                    if self.tick_of(&Self::row_ids(d)) != Tick::Off {
-                        self.surveys.insert(d.id.clone(), crate::survey::start(d.root.clone(), d.stats_key()));
-                    }
-                }
-            }
-        }
         if let Some(m) = &self.message {
             ui.add_space(6.0);
             ui.colored_label(pal().warn, m);
@@ -636,15 +665,11 @@ impl eframe::App for App {
                 .scroll_offset(self.capture.offset)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         }
-        let fixed_width = self.preview.is_some().then_some(PREVIEW_WIDTH - 36.0);
         let out = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal().bg))
             .show(ui, |ui| {
                 scroll.show(ui, |ui| {
                     egui::Frame::new().inner_margin(Margin::same(18)).show(ui, |ui| {
-                        if let Some(w) = fixed_width {
-                            ui.set_width(w);
-                        }
                         self.content(ui)
                     });
                 })
@@ -661,13 +686,20 @@ impl eframe::App for App {
 impl App {
     /// Sizes the window to its content, so there's no empty space below it. Runs every frame, so
     /// the window grows when the progress card appears.
+    /// Sizes the window to its content: as tall as it needs, and wide enough for the progress
+    /// column once a pass has started.
     fn fit_height(&mut self, ctx: &egui::Context, content: f32) {
         let Some(inner) = ctx.input(|i| i.viewport().inner_rect) else { return };
-        let monitor = ctx.input(|i| i.viewport().monitor_size).map_or(f32::MAX, |m| m.y - 80.0);
-        let want = content.min(monitor).round();
-        if (inner.height() - want).abs() > 1.0 && self.fitted != Some(want) {
+        let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(f32::MAX, f32::MAX));
+        let want_h = content.min(monitor.y - 80.0).round();
+        let mut want_w = LEFT_WIDTH + 2.0 * MARGIN;
+        if self.progress.is_some() {
+            want_w += COLUMN_GAP + RIGHT_WIDTH;
+        }
+        let want = vec2(want_w.min(monitor.x).round(), want_h);
+        if ((inner.height() - want.y).abs() > 1.0 || (inner.width() - want.x).abs() > 1.0) && self.fitted != Some(want) {
             self.fitted = Some(want);
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(inner.width(), want)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
         }
     }
 
@@ -752,6 +784,13 @@ fn stitch(tiles: &[(Vec2, Arc<egui::ColorImage>)], view: Vec2, content: Vec2, pp
     out
 }
 
+/// Saved picks as rows of today's drives: an older folder pick on a drive that is now one row
+/// becomes that drive's row.
+fn carry_over(picks: &[String], drives: &[Drive]) -> HashSet<String> {
+    let rows = scope::rows(drives);
+    picks.iter().map(|p| rows.iter().find(|r| scope::picks_row(p, r)).map_or_else(|| p.clone(), |r| r.id.clone())).collect()
+}
+
 fn sample_drive(letter: char, label: &str, size: u64, free: u64, folders: Vec<scope::Folder>) -> Drive {
     Drive {
         id: format!("{letter}:"),
@@ -760,7 +799,7 @@ fn sample_drive(letter: char, label: &str, size: u64, free: u64, folders: Vec<sc
         root: format!("{letter}:\\").into(),
         size,
         free,
-        system: !folders.is_empty(),
+        system: letter == 'C',
         folders,
     }
 }

@@ -44,7 +44,7 @@ impl Drive {
 
     /// The row ids a drive's card stands for: its folders, or the whole drive.
     pub fn row_ids(&self) -> Vec<String> {
-        if self.system { self.folders.iter().map(|f| self.folder_id(&f.label)).collect() } else { vec![self.whole_id()] }
+        if self.folders.is_empty() { vec![self.whole_id()] } else { self.folders.iter().map(|f| self.folder_id(&f.label)).collect() }
     }
 
     /// The key its background check is saved under.
@@ -65,12 +65,12 @@ pub struct Row {
 pub fn rows(drives: &[Drive]) -> Vec<Row> {
     let mut out = Vec::new();
     for d in drives {
-        if d.system {
+        if !d.folders.is_empty() {
             for f in &d.folders {
                 out.push(Row { id: d.folder_id(&f.label), paths: f.paths.clone(), on_system_drive: true });
             }
         } else {
-            out.push(Row { id: d.whole_id(), paths: vec![d.root.clone()], on_system_drive: false });
+            out.push(Row { id: d.whole_id(), paths: vec![d.root.clone()], on_system_drive: d.system });
         }
     }
     out
@@ -80,9 +80,16 @@ pub fn rows(drives: &[Drive]) -> Vec<Row> {
 pub fn targets(ids: &[String], drives: &[Drive]) -> Vec<crate::pass::Target> {
     rows(drives)
         .into_iter()
-        .filter(|r| ids.iter().any(|i| i.eq_ignore_ascii_case(&r.id)))
+        .filter(|r| ids.iter().any(|i| picks_row(i, r)))
         .flat_map(|r| r.paths.into_iter().map(move |path| crate::pass::Target { path, on_system_drive: r.on_system_drive }))
         .collect()
+}
+
+/// Whether a saved id picks a row. A whole-drive row is also picked by an older folder id on that
+/// drive (`C:\\AppData` from when the Windows drive had folder rows), so saved picks carry over.
+pub fn picks_row(id: &str, row: &Row) -> bool {
+    id.eq_ignore_ascii_case(&row.id)
+        || (row.on_system_drive && row.paths.len() == 1 && row.paths[0].to_string_lossy() == row.id && id.to_lowercase().starts_with(&row.id.to_lowercase()))
 }
 
 /// A folder given on the command line: allowed anywhere on a drive without Windows, and only
@@ -97,6 +104,10 @@ pub fn allowed_folder(path: &Path, drives: &[Drive]) -> Option<crate::pass::Targ
         .max_by_key(|d| d.whole_id().len())?;
     if !drive.system {
         return Some(crate::pass::Target { path: plain, on_system_drive: false });
+    }
+    #[cfg(windows)]
+    if drive.folders.is_empty() {
+        return crate::platform::system_path_allowed(&drive.root, &plain).then_some(crate::pass::Target { path: plain, on_system_drive: true });
     }
     let inside = drive.folders.iter().flat_map(|f| &f.paths).any(|p| plain.starts_with(p));
     inside.then_some(crate::pass::Target { path: plain, on_system_drive: true })
