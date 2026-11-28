@@ -705,7 +705,8 @@ fn stitch(tiles: &[(Vec2, Arc<egui::ColorImage>)], view: Vec2, content: Vec2, pp
 /// One button of the Off / Daily / Weekly / Monthly choice. Off shows neutral when picked.
 fn segment(ui: &mut egui::Ui, label: &str, selected: bool, active: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.0), Color32::WHITE);
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 18.0, 26.0), Sense::click());
+    let (full, resp) = ui.allocate_exact_size(vec2(galley.size().x + 18.0, 26.0), Sense::click());
+    let rect = pressed_rect(ui, &resp, full);
     let color = if active { pal().schedule } else { pal().weak };
     let (fill, text) = if selected {
         (if active { color } else { pal().track }, if active { pal().schedule_dark } else { pal().text })
@@ -735,8 +736,8 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 fn check(ui: &mut egui::Ui, tick: Tick, enabled: bool) -> egui::Response {
     // As tall as a drive letter badge, so a row's checkbox, letter and name share one center line.
     let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0 * press_scale(ui, &resp)));
     let p = ui.painter();
-    let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0));
     let hover = resp.hovered() && enabled;
     if tick == Tick::Off {
         p.rect(r, 5.0, pal().card, Stroke::new(1.5, if hover { pal().mark } else { pal().weak }), StrokeKind::Inside);
@@ -796,13 +797,38 @@ fn stat(ui: &mut egui::Ui, value: &str, label: &str, color: Color32) {
     });
 }
 
+/// How far a control is shrunk while held down: 1 at rest, eased toward `PRESSED` on press.
+const PRESSED: f32 = 0.93;
+
+fn press_scale(ui: &egui::Ui, resp: &egui::Response) -> f32 {
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.06);
+    egui::lerp(1.0..=PRESSED, t)
+}
+
+fn pressed_rect(ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(rect.center(), rect.size() * press_scale(ui, resp))
+}
+
 fn big_button(ui: &mut egui::Ui, text: &str, color: Color32, enabled: bool) -> egui::Response {
-    let b = egui::Button::new(RichText::new(text).font(bold(15.0)).color(if enabled { pal().accent_dark } else { pal().weak }))
-        .fill(if enabled { color } else { pal().track })
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(150.0, 36.0));
-    ui.add_enabled(enabled, b)
+    let galley = ui.painter().layout_no_wrap(text.into(), bold(15.0), Color32::WHITE);
+    let size = vec2((galley.size().x + 40.0).max(150.0), 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let r = pressed_rect(ui, &resp, rect);
+    let fill = if !enabled {
+        pal().track
+    } else if resp.hovered() {
+        color.gamma_multiply(1.08)
+    } else {
+        color
+    };
+    let p = ui.painter();
+    p.rect_filled(r, 8.0 * (r.height() / rect.height()), fill);
+    let font = bold(15.0 * r.height() / rect.height());
+    p.text(r.center(), egui::Align2::CENTER_CENTER, text, font, if enabled { pal().accent_dark } else { pal().weak });
+    if enabled {
+        resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn group(n: u64) -> String {
