@@ -28,17 +28,22 @@ pub fn background_thread() {
     }
 }
 
-/// Held while a pass runs: an exclusive lock on a file in the shared data folder.
+/// Held while a pass runs: an exclusive lock on a file in the state folder. The window, which can't
+/// write there, checks it with a shared lock instead, which fails while a pass holds it.
 pub struct PassLock {
-    _file: std::fs::File,
+    _file: Option<std::fs::File>,
 }
 
 impl PassLock {
     pub fn try_take() -> Option<PassLock> {
-        let dir = super::data_dir();
-        let _ = super::ensure_data_dir();
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("pass.lock")).ok()?;
-        super::share(&dir.join("pass.lock"));
-        (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(PassLock { _file: f })
+        let path = super::state_dir().join("pass.lock");
+        if super::is_admin() {
+            super::ensure_state_dir().ok()?;
+            let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).ok()?;
+            return (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(PassLock { _file: Some(f) });
+        }
+        // No lock file yet: no pass has ever run.
+        let Ok(f) = std::fs::File::open(&path) else { return Some(PassLock { _file: None }) };
+        (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0).then_some(PassLock { _file: Some(f) })
     }
 }

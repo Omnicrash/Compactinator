@@ -57,7 +57,8 @@ pub fn install_as_admin() -> Result<(), String> {
 pub fn remove_as_admin() -> Result<(), String> {
     let _ = std::process::Command::new("/bin/launchctl").args(["bootout", &format!("system/{LABEL}")]).output();
     let _ = std::fs::remove_file(plist_path());
-    let _ = std::fs::remove_dir_all(install_dir());
+    // Only the program: the state folder next to it keeps what passes learned.
+    let _ = std::fs::remove_file(installed_exe());
     Ok(())
 }
 

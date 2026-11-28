@@ -48,6 +48,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub saved_by_root: std::collections::HashMap<String, u64>,
     pub done: bool,
+    /// Which pass request this answers, so the window ignores an older pass's report.
+    #[serde(default)]
+    pub run: u64,
 }
 
 impl Progress {
@@ -66,6 +69,7 @@ impl Progress {
             working: self.working.lock().unwrap().iter().flatten().cloned().collect(),
             saved_by_root: self.saved_by_root.lock().unwrap().clone(),
             done: self.done.load(Relaxed),
+            run: 0,
         }
     }
 

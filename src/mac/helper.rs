@@ -16,18 +16,23 @@ use crate::store::SkipList;
 #[derive(Serialize, Deserialize)]
 struct Request {
     ids: Vec<String>,
+    /// Ties the pass's reports to this request.
+    run: u64,
 }
 
+/// Written by the window, read by the pass.
 fn request_file() -> PathBuf {
-    super::data_dir().join("request.json")
+    super::shared_dir().join("request.json")
 }
 
+/// Written by the pass in its own folder, read by the window.
 fn progress_file() -> PathBuf {
-    super::data_dir().join("progress.json")
+    super::state_dir().join("progress.json")
 }
 
+/// Left by the window to ask the pass to stop. The pass only checks that it's there.
 fn stop_file() -> PathBuf {
-    super::data_dir().join("stop")
+    super::shared_dir().join("stop")
 }
 
 /// Runs a shell command as admin through macOS' password prompt. Blocks until it ends.
@@ -51,22 +56,24 @@ pub fn quoted_exe() -> String {
 
 /// From the window: starts a pass over the picked rows as admin and mirrors its progress.
 pub fn start_pass(ids: Vec<String>, _drives: &[Drive], progress: Arc<Progress>) {
-    let _ = super::ensure_data_dir();
+    let _ = super::ensure_shared_dir();
     let _ = std::fs::remove_file(stop_file());
-    let _ = std::fs::remove_file(progress_file());
-    let _ = std::fs::write(request_file(), serde_json::to_vec(&Request { ids }).unwrap_or_default());
-    super::share(&request_file());
+    let run = crate::store::now_secs();
+    let tmp = super::shared_dir().join("request.json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::write(&tmp, serde_json::to_vec(&Request { ids, run }).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, request_file());
+    }
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let (progress, finished) = (progress.clone(), finished.clone());
         std::thread::spawn(move || {
             while !finished.load(Relaxed) {
-                if let Some(s) = read_snapshot() {
+                if let Some(s) = read_snapshot(run) {
                     progress.apply(&s);
                 }
                 if progress.cancel.load(Relaxed) && !stop_file().exists() {
                     let _ = std::fs::write(stop_file(), b"");
-                    super::share(&stop_file());
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -75,7 +82,7 @@ pub fn start_pass(ids: Vec<String>, _drives: &[Drive], progress: Arc<Progress>) 
     std::thread::spawn(move || {
         let r = run_as_admin(&format!("{} --helper", quoted_exe()));
         finished.store(true, Relaxed);
-        if let Some(s) = read_snapshot() {
+        if let Some(s) = read_snapshot(run) {
             progress.apply(&s);
         }
         if let Err(e) = r {
@@ -86,29 +93,44 @@ pub fn start_pass(ids: Vec<String>, _drives: &[Drive], progress: Arc<Progress>) 
     });
 }
 
-fn read_snapshot() -> Option<Snapshot> {
-    serde_json::from_slice(&std::fs::read(progress_file()).ok()?).ok()
+/// The pass's latest report, if it answers this request.
+fn read_snapshot(run: u64) -> Option<Snapshot> {
+    let s: Snapshot = serde_json::from_slice(&std::fs::read(progress_file()).ok()?).ok()?;
+    (s.run == run).then_some(s)
 }
 
+/// As admin, into the state folder only.
 fn write_snapshot(s: &Snapshot) {
-    let tmp = super::data_dir().join("progress.json.tmp");
+    let tmp = super::state_dir().join("progress.json.tmp");
+    let _ = std::fs::remove_file(&tmp);
     if std::fs::write(&tmp, serde_json::to_vec(s).unwrap_or_default()).is_ok() {
-        super::share(&tmp);
         let _ = std::fs::rename(tmp, progress_file());
     }
+}
+
+/// Whether the window asked to stop. A link or anything else under that name counts too: the pass
+/// only looks, it never opens or follows it.
+fn stop_requested() -> bool {
+    std::fs::symlink_metadata(stop_file()).is_ok()
 }
 
 /// `--helper`, running as admin: the pass the window asked for. Reports progress every quarter
 /// second and stops when the window leaves a stop request.
 pub fn helper() -> i32 {
+    if super::ensure_state_dir().is_err() {
+        return 4;
+    }
+    // The request comes from a folder anyone can write: read as plain data, and its rows are
+    // checked against the allowed ones below (`scope::targets` drops anything else).
     let Ok(bytes) = std::fs::read(request_file()) else { return 2 };
     let Ok(req) = serde_json::from_slice::<Request>(&bytes) else { return 2 };
     let Some(_lock) = super::priority::PassLock::try_take() else {
-        let mut s = Snapshot { done: true, error_count: 1, ..Default::default() };
+        let mut s = Snapshot { done: true, error_count: 1, run: req.run, ..Default::default() };
         s.errors.push("A scheduled pass is running right now.".into());
         write_snapshot(&s);
         return 3;
     };
+    let run = req.run;
     let targets = crate::scope::targets(&req.ids, &super::drives());
     let progress = Arc::new(Progress::default());
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -116,8 +138,8 @@ pub fn helper() -> i32 {
         let (progress, done) = (progress.clone(), done.clone());
         std::thread::spawn(move || {
             while !done.load(Relaxed) {
-                write_snapshot(&progress.snapshot());
-                if stop_file().exists() {
+                write_snapshot(&Snapshot { run, ..progress.snapshot() });
+                if stop_requested() {
                     progress.cancel.store(true, Relaxed);
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -134,7 +156,6 @@ pub fn helper() -> i32 {
     done.store(true, Relaxed);
     let _ = reporter.join();
     progress.done.store(true, Relaxed);
-    write_snapshot(&progress.snapshot());
-    let _ = std::fs::remove_file(stop_file());
+    write_snapshot(&Snapshot { run, ..progress.snapshot() });
     0
 }

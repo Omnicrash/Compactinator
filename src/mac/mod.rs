@@ -15,21 +15,40 @@ use std::path::{Path, PathBuf};
 pub use drives::drives;
 pub use helper::start_pass;
 
-/// Shared by the window (running as you) and passes (running as admin), so everyone can write it.
-pub fn data_dir() -> PathBuf {
+/// Where passes write, running as admin: a folder only admin can change. The window, running as
+/// the person, can read it. Writing only here is what keeps an ordinary program from planting a
+/// link that an admin pass would follow.
+pub fn state_dir() -> PathBuf {
+    PathBuf::from("/Library/Application Support/Compactinator/state")
+}
+
+/// Where the window writes, running as the person: settings, pass requests, the stop request and
+/// drive checks. Passes only read from it, never write, and never follow links in it.
+pub fn shared_dir() -> PathBuf {
     PathBuf::from("/Users/Shared/Compactinator")
 }
 
-pub fn ensure_data_dir() -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir())?;
-    share(&data_dir());
+/// From the window: the shared folder, open to every account on this Mac.
+pub fn ensure_shared_dir() -> std::io::Result<()> {
+    std::fs::create_dir_all(shared_dir())?;
+    let _ = std::fs::set_permissions(shared_dir(), std::fs::Permissions::from_mode(0o777));
     Ok(())
 }
 
-/// Opens a file or folder in the data folder to every account on this Mac.
-pub fn share(path: &Path) {
-    let mode = if path.is_dir() { 0o777 } else { 0o666 };
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+/// As admin: the state folder, refusing one that isn't a real folder owned by admin.
+pub fn ensure_state_dir() -> std::io::Result<()> {
+    std::fs::create_dir_all(state_dir())?;
+    for dir in [state_dir().parent().unwrap_or(Path::new("/")).to_path_buf(), state_dir()] {
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(std::io::Error::other(format!("{} isn't a folder only admin can change", dir.display())));
+        }
+    }
+    Ok(())
+}
+
+pub fn is_admin() -> bool {
+    unsafe { libc::geteuid() == 0 }
 }
 
 pub fn local_time() -> String {

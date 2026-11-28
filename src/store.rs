@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::platform::{data_dir, local_time};
+pub use crate::platform::{local_time, shared_dir, state_dir};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Frequency {
@@ -58,35 +58,37 @@ pub struct LastRun {
     pub finished: bool,
 }
 
-fn load_json<T: for<'a> Deserialize<'a> + Default>(name: &str) -> T {
-    std::fs::read(data_dir().join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+fn load_json<T: for<'a> Deserialize<'a> + Default>(dir: &Path, name: &str) -> T {
+    std::fs::read(dir.join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn save_json<T: Serialize>(name: &str, v: &T) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir())?;
-    let tmp = data_dir().join(format!("{name}.tmp"));
+/// Writes through a temporary file and a rename, so a reader never sees half a file.
+fn save_json<T: Serialize>(dir: &Path, name: &str, v: &T) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    let _ = std::fs::remove_file(&tmp);
     std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
-    std::fs::rename(tmp, data_dir().join(name))
+    std::fs::rename(tmp, dir.join(name))
 }
 
 impl Config {
     pub fn load() -> Self {
-        load_json("config.json")
+        load_json(&shared_dir(), "config.json")
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        save_json("config.json", self)
+        save_json(&shared_dir(), "config.json", self)
     }
 }
 
 impl LastRun {
     pub fn load() -> Option<Self> {
-        let r: LastRun = load_json("last-run.json");
+        let r: LastRun = load_json(&state_dir(), "last-run.json");
         (!r.ended.is_empty()).then_some(r)
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        save_json("last-run.json", self)
+        save_json(&state_dir(), "last-run.json", self)
     }
 }
 
@@ -98,12 +100,32 @@ pub struct RootStats {
     pub saved: u64,
 }
 
+/// What passes recorded, overlaid with the window's background checks of whole drives, which are
+/// newer and cover everything on a drive.
 pub fn load_stats() -> HashMap<String, RootStats> {
-    load_json("stats.json")
+    let mut stats: HashMap<String, RootStats> = load_json(&state_dir(), "stats.json");
+    if shared_dir() != state_dir() {
+        let checked: HashMap<String, RootStats> = load_json(&shared_dir(), "drive-checks.json");
+        stats.extend(checked);
+    }
+    stats
 }
 
+/// Written by passes.
 pub fn save_stats(stats: &HashMap<String, RootStats>) -> std::io::Result<()> {
-    save_json("stats.json", stats)
+    save_json(&state_dir(), "stats.json", stats)
+}
+
+/// Written by the window's background check of a whole drive.
+pub fn save_drive_check(key: String, s: RootStats) -> std::io::Result<()> {
+    if shared_dir() == state_dir() {
+        let mut stats = load_stats();
+        stats.insert(key, s);
+        return save_stats(&stats);
+    }
+    let mut checked: HashMap<String, RootStats> = load_json(&shared_dir(), "drive-checks.json");
+    checked.insert(key, s);
+    save_json(&shared_dir(), "drive-checks.json", &checked)
 }
 
 /// Files that compressing didn't shrink, per pass root, keyed by a hash of the path.
@@ -131,7 +153,7 @@ pub fn path_key(path: &Path) -> u64 {
 impl SkipList {
     pub fn load() -> Self {
         let mut s = SkipList::default();
-        let Ok(mut f) = std::fs::File::open(data_dir().join(SKIP_FILE)) else { return s };
+        let Ok(mut f) = std::fs::File::open(state_dir().join(SKIP_FILE)) else { return s };
         let mut buf = Vec::new();
         if f.read_to_end(&mut buf).is_err() || !buf.starts_with(SKIP_MAGIC) {
             return s;
@@ -178,8 +200,8 @@ impl SkipList {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(data_dir())?;
-        let tmp = data_dir().join(format!("{SKIP_FILE}.tmp"));
+        std::fs::create_dir_all(state_dir())?;
+        let tmp = state_dir().join(format!("{SKIP_FILE}.tmp"));
         let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         w.write_all(SKIP_MAGIC)?;
         w.write_all(&(self.roots.len() as u32).to_le_bytes())?;
@@ -194,7 +216,7 @@ impl SkipList {
             }
         }
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(tmp, data_dir().join(SKIP_FILE))
+        std::fs::rename(tmp, state_dir().join(SKIP_FILE))
     }
 }
 

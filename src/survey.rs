@@ -48,12 +48,7 @@ pub fn start(root: PathBuf, key: String) -> Arc<Survey> {
                 }
             }
         }
-        let mut stats = crate::store::load_stats();
-        stats.insert(
-            key,
-            RootStats { on_disk: survey.on_disk.load(Relaxed), saved: survey.saved.load(Relaxed) },
-        );
-        let _ = crate::store::save_stats(&stats);
+        let _ = crate::store::save_drive_check(key, RootStats { on_disk: survey.on_disk.load(Relaxed), saved: survey.saved.load(Relaxed) });
         survey.running.store(false, Relaxed);
     });
     s

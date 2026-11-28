@@ -42,7 +42,13 @@ pub fn start_pass(ids: Vec<String>, drives: &[Drive], progress: Arc<Progress>) {
     });
 }
 
-pub fn data_dir() -> PathBuf {
+/// Where passes write: on Windows the window runs as admin too, so it's one folder.
+pub fn state_dir() -> PathBuf {
+    shared_dir()
+}
+
+/// Where the window writes.
+pub fn shared_dir() -> PathBuf {
     let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
     base.join("Compactinator")
 }
