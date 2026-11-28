@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
-use crate::pass::{self, Progress};
+use crate::pass::Progress;
 use crate::platform::priority::PassLock;
 use crate::platform::schedule;
 use crate::scope::{self, Drive, format_size};
-use crate::store::{Config, Frequency, LastRun, RootStats, SkipList};
+use crate::store::{Config, Frequency, LastRun, RootStats};
 
 /// A color scheme. Each one follows the same rules: used space takes the main hue and saved space a
 /// lighter neighbor of it, actions (title, checkboxes, button) share the main hue, the schedule takes
@@ -139,6 +139,12 @@ pub fn run(preview: Option<Preview>) {
     }
 }
 
+#[cfg(not(windows))]
+fn error_box(text: &str) {
+    eprintln!("{text}");
+}
+
+#[cfg(windows)]
 fn error_box(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
     let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -150,9 +156,16 @@ fn error_box(text: &str) {
 /// Segoe UI from Windows when it's there, with the built-in font as the fallback.
 fn setup_style(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
-    for (name, file) in [("segoe", "segoeui.ttf"), ("segoe-bold", "seguisb.ttf")] {
-        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+    #[cfg(windows)]
+    let files = {
+        let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
+        [("segoe", dir.join("segoeui.ttf")), ("segoe-bold", dir.join("seguisb.ttf"))]
+    };
+    // The system font, SF Pro; its default instance is the regular weight.
+    #[cfg(not(windows))]
+    let files = [("segoe", "/System/Library/Fonts/SFNS.ttf".into()), ("segoe-bold", std::path::PathBuf::from("/System/Library/Fonts/SFNS.ttf"))];
+    for (name, file) in files {
+        if let Ok(bytes) = std::fs::read(file) {
             fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
         }
     }
@@ -347,30 +360,12 @@ impl App {
             return;
         }
         let ids: Vec<String> = self.picks.iter().cloned().collect();
-        let targets = scope::targets(&ids, &self.drives);
         let progress = Arc::new(Progress::default());
         self.progress = Some(progress.clone());
         self.pass_handled = false;
         self.message = None;
         self.show_errors = false;
-        std::thread::spawn(move || {
-            // Taken on this thread: a Windows mutex belongs to the thread that takes it.
-            let Some(_lock) = PassLock::try_take() else {
-                progress.done.store(true, Relaxed);
-                return;
-            };
-            let skip = Mutex::new(SkipList::load());
-            let mut checkpoint = || {
-                let _ = skip.lock().unwrap().save();
-            };
-            // The pass runs in background mode, like the scheduled one, so the PC stays responsive;
-            // only its threads, so the window keeps normal priority.
-            crate::platform::priority::background_thread();
-            pass::run(&targets, crate::worker_threads(false), true, &progress, &skip, &mut checkpoint);
-            let _ = skip.into_inner().unwrap().save();
-            let _ = crate::summary(&progress).save();
-            progress.done.store(true, Relaxed);
-        });
+        crate::platform::start_pass(ids, &self.drives, progress);
     }
 
     /// Saves the picks, which the scheduled pass also uses, and adds, replaces or removes the
@@ -539,7 +534,7 @@ impl App {
 
         ui.add_space(6.0);
         if self.scheduled {
-            ui.label(RichText::new("Runs when the PC is idle").color(pal().schedule).small());
+            ui.label(RichText::new(if cfg!(windows) { "Runs when the PC is idle" } else { "Runs when the Mac is idle" }).color(pal().schedule).small());
         }
         let last = match &self.last_run {
             Some(r) => format!("Last compactinated {}, {} saved", r.ended, format_size(r.saved)),

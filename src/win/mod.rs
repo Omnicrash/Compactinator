@@ -11,6 +11,37 @@ use std::path::{Path, PathBuf};
 
 pub use drives::drives;
 
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+
+use crate::pass::Progress;
+use crate::scope::Drive;
+use crate::store::SkipList;
+
+/// From the window: a pass over the picked rows on a thread of its own. The window already runs
+/// as admin on Windows.
+pub fn start_pass(ids: Vec<String>, drives: &[Drive], progress: Arc<Progress>) {
+    let targets = crate::scope::targets(&ids, drives);
+    std::thread::spawn(move || {
+        // Taken on this thread: a Windows mutex belongs to the thread that takes it.
+        let Some(_lock) = priority::PassLock::try_take() else {
+            progress.done.store(true, Relaxed);
+            return;
+        };
+        let skip = Mutex::new(SkipList::load());
+        let mut checkpoint = || {
+            let _ = skip.lock().unwrap().save();
+        };
+        // The pass runs in background mode, like the scheduled one, so the PC stays responsive;
+        // only its threads, so the window keeps normal priority.
+        priority::background_thread();
+        crate::pass::run(&targets, crate::worker_threads(false), true, &progress, &skip, &mut checkpoint);
+        let _ = skip.into_inner().unwrap().save();
+        let _ = crate::summary(&progress).save();
+        progress.done.store(true, Relaxed);
+    });
+}
+
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
     base.join("Compactinator")

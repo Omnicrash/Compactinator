@@ -2,13 +2,16 @@
 //! shows. The pass itself is per platform (`platform::pass::run`).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+use serde::{Deserialize, Serialize};
 
 pub use crate::platform::pass::run;
 
 pub struct Target {
     pub path: std::path::PathBuf,
     /// Inside a drive that holds Windows: drivers (`.sys`) are left alone, since some load at boot.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub on_system_drive: bool,
 }
 
@@ -20,8 +23,44 @@ pub struct Progress {
     pub error_count: AtomicU64,
     pub errors: Mutex<Vec<String>>,
     /// Per worker, the file it's on and that file's size; `None` while it waits for the next one.
-    pub working: Mutex<Vec<Option<(String, u64)>>>,
+    pub working: std::sync::Arc<Mutex<Vec<Option<(String, u64)>>>>,
     pub cancel: AtomicBool,
     pub done: AtomicBool,
 }
 
+
+/// A pass's progress as plain data: how a pass running with admin rights on a Mac reports to the
+/// window, which runs as the person.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub checked: u64,
+    pub compressed: u64,
+    pub saved: u64,
+    pub error_count: u64,
+    pub errors: Vec<String>,
+    pub working: Vec<(String, u64)>,
+    pub done: bool,
+}
+
+impl Progress {
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            checked: self.checked.load(Relaxed),
+            compressed: self.compressed.load(Relaxed),
+            saved: self.saved.load(Relaxed),
+            error_count: self.error_count.load(Relaxed),
+            errors: self.errors.lock().unwrap().clone(),
+            working: self.working.lock().unwrap().iter().flatten().cloned().collect(),
+            done: self.done.load(Relaxed),
+        }
+    }
+
+    pub fn apply(&self, s: &Snapshot) {
+        self.checked.store(s.checked, Relaxed);
+        self.compressed.store(s.compressed, Relaxed);
+        self.saved.store(s.saved, Relaxed);
+        self.error_count.store(s.error_count, Relaxed);
+        *self.errors.lock().unwrap() = s.errors.clone();
+        *self.working.lock().unwrap() = s.working.iter().cloned().map(Some).collect();
+    }
+}

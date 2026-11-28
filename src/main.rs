@@ -35,6 +35,12 @@ fn main() {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        Some("--helper") => std::process::exit(mac::helper::helper()),
+        #[cfg(target_os = "macos")]
+        Some("--schedule-on") => std::process::exit(report(mac::schedule::install_as_admin())),
+        #[cfg(target_os = "macos")]
+        Some("--schedule-off") => std::process::exit(report(mac::schedule::remove_as_admin())),
         Some("--weekly-on") => std::process::exit(report(schedule::install())),
         Some("--weekly-off") => std::process::exit(report(schedule::remove())),
         Some("--preview") => {
@@ -67,6 +73,10 @@ pub fn worker_threads(background: bool) -> usize {
 
 /// What the scheduled task runs each time the PC goes idle: a pass over the ticked rows at the
 /// lowest priority, unless the last finished pass is more recent than the chosen frequency.
+/// How long a Mac has to sit untouched before a scheduled pass starts.
+#[cfg(target_os = "macos")]
+const MAC_IDLE_BEFORE: u64 = 600;
+
 fn weekly() {
     let config = Config::load();
     if let Some(last) = LastRun::load()
@@ -75,10 +85,17 @@ fn weekly() {
     {
         return;
     }
+    // launchd has no idle trigger: on a Mac the pass checks the idle time itself.
+    #[cfg(target_os = "macos")]
+    if mac::idle_seconds().is_none_or(|s| s < MAC_IDLE_BEFORE) {
+        return;
+    }
     priority::background_process();
     let Some(_lock) = PassLock::try_take() else { return };
     let targets = scope::targets(&config.weekly, &scope::drives());
     let progress = Progress::default();
+    #[cfg(target_os = "macos")]
+    let watching = std::sync::atomic::AtomicBool::new(true);
     let skip = Mutex::new(SkipList::load());
     // The task gets stopped hard when the PC is used again, so progress is saved as it goes.
     let mut checkpoint = || {
@@ -87,7 +104,23 @@ fn weekly() {
         s.finished = false;
         let _ = s.save();
     };
-    pass::run(&targets, worker_threads(true), true, &progress, &skip, &mut checkpoint);
+    std::thread::scope(|scope| {
+        // And stops it as soon as the Mac is used again.
+        #[cfg(target_os = "macos")]
+        scope.spawn(|| {
+            use std::sync::atomic::Ordering::Relaxed;
+            while watching.load(Relaxed) {
+                if mac::idle_seconds().is_some_and(|s| s < 30) {
+                    progress.cancel.store(true, Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        });
+        pass::run(&targets, worker_threads(true), true, &progress, &skip, &mut checkpoint);
+        #[cfg(target_os = "macos")]
+        watching.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = scope;
+    });
     let _ = skip.into_inner().unwrap().save();
     let _ = summary(&progress).save();
 }
