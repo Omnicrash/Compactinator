@@ -72,8 +72,14 @@ pub fn start_pass(ids: Vec<String>, _drives: &[Drive], progress: Arc<Progress>) 
                 if let Some(s) = read_snapshot(run) {
                     progress.apply(&s);
                 }
-                if progress.cancel.load(Relaxed) && !stop_file().exists() {
-                    let _ = std::fs::write(stop_file(), b"");
+                // Stop and taking it back: the stop request comes and goes with the pause.
+                let wanted = progress.pause.load(Relaxed);
+                if wanted != stop_file().exists() {
+                    if wanted {
+                        let _ = std::fs::write(stop_file(), b"");
+                    } else {
+                        let _ = std::fs::remove_file(stop_file());
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -139,9 +145,7 @@ pub fn helper() -> i32 {
         std::thread::spawn(move || {
             while !done.load(Relaxed) {
                 write_snapshot(&Snapshot { run, ..progress.snapshot() });
-                if stop_requested() {
-                    progress.cancel.store(true, Relaxed);
-                }
+                progress.pause.store(stop_requested(), Relaxed);
                 std::thread::sleep(Duration::from_millis(250));
             }
         })

@@ -78,6 +78,9 @@ pub fn run(
     'roots: for (i, t) in targets.iter().enumerate() {
         let mut stack = vec![t.path.clone()];
         while let Some(dir) = stack.pop() {
+            if progress.pause.load(Relaxed) {
+                progress.cancel.store(true, Relaxed);
+            }
             if progress.cancel.load(Relaxed) {
                 complete[i] = false;
                 break 'roots;
@@ -128,6 +131,11 @@ pub fn run(
                     if last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
                         checkpoint();
                         last_checkpoint = Instant::now();
+                    }
+                    // Stop is a pause: a batch in work is finished, then the pass ends, unless the
+                    // stop was taken back meanwhile.
+                    if progress.pause.load(Relaxed) {
+                        progress.cancel.store(true, Relaxed);
                     }
                     if progress.cancel.load(Relaxed) {
                         complete[i] = false;

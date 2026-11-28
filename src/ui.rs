@@ -257,8 +257,6 @@ struct App {
     space_read_at: f64,
     /// The skipped file types as typed in the window.
     types_text: String,
-    /// Stop was pressed twice: the window no longer waits for the pass to finish its last files.
-    let_go: bool,
     updates: Arc<Mutex<Updates>>,
 }
 
@@ -309,7 +307,6 @@ impl App {
             space_read_at: 0.0,
             types_text,
             updates: Arc::default(),
-            let_go: false,
         }
         .checking_updates(check_at_start)
     }
@@ -452,7 +449,6 @@ impl App {
             space_read_at: 0.0,
             types_text: crate::pass::VIDEO_EXTENSIONS.join(" "),
             updates: Arc::default(),
-            let_go: false,
         }
     }
 
@@ -502,14 +498,8 @@ impl App {
         }
     }
 
-    /// A pass is on, and the window hasn't let go of it (a second press on Stop).
     fn running(&self) -> bool {
-        !self.let_go && self.progress.as_ref().is_some_and(|p| !p.done.load(Relaxed))
-    }
-
-    /// The pass the window let go of is still finishing its last files.
-    fn finishing(&self) -> bool {
-        self.let_go && self.progress.as_ref().is_some_and(|p| !p.done.load(Relaxed))
+        self.progress.as_ref().is_some_and(|p| !p.done.load(Relaxed))
     }
 
     fn row_ids(d: &Drive) -> Vec<String> {
@@ -529,18 +519,13 @@ impl App {
 
     fn start(&mut self) {
         if PassLock::try_take().is_none() {
-            self.message = Some(if self.finishing() {
-                "The last pass is still finishing.".into()
-            } else {
-                "A scheduled pass is running right now.".into()
-            });
+            self.message = Some("A scheduled pass is running right now.".into());
             return;
         }
         let ids: Vec<String> = self.picks.iter().cloned().collect();
         let progress = Arc::new(Progress::default());
         self.progress = Some(progress.clone());
         self.pass_handled = false;
-        self.let_go = false;
         self.message = None;
         self.show_errors = false;
         crate::platform::start_pass(ids, &self.drives, progress);
@@ -697,9 +682,6 @@ impl App {
                 if self.preview.is_none() {
                     self.refresh_space(ui.ctx());
                 }
-            } else if self.finishing() {
-                // Let go of with Stop now: look once a second whether its last files are done.
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
             } else if p.done.load(Relaxed) && self.preview.is_none() && !self.pass_handled {
                 // Once per pass: pick up its results and recheck the drives it went through.
                 self.pass_handled = true;
@@ -732,20 +714,15 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if running {
-                // After Stop, each worker still finishes the file it's on, which can take a while
-                // for a big file. A second press lets go: the window is free again and those last
-                // files finish in the background.
-                let stopping = self.progress.as_ref().is_some_and(|p| p.cancel.load(Relaxed));
-                let label = if stopping { "Stop now" } else { "Stop" };
-                if big_button(ui, label, pal().warn, true).clicked() {
-                    if stopping {
-                        self.let_go = true;
-                    } else if let Some(p) = &self.progress {
-                        p.cancel.store(true, Relaxed);
+                // Stop pauses: no new files start, and the pass ends once the files in work are
+                // done, which can take a while for a big file. Until then, pressing Stopping takes
+                // the stop back and the pass carries on.
+                if let Some(p) = &self.progress {
+                    let stopping = p.pause.load(Relaxed);
+                    let label = if stopping { "Stopping\u{2026}" } else { "Stop" };
+                    if big_button(ui, label, pal().warn, !p.cancel.load(Relaxed)).clicked() {
+                        p.pause.store(!stopping, Relaxed);
                     }
-                }
-                if stopping {
-                    ui.label(RichText::new("Finishing the files in progress").color(pal().weak).small());
                 }
             } else if big_button(ui, "Compactinate", pal().mark, !self.picks.is_empty()).clicked() {
                 self.start();

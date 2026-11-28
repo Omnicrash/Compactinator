@@ -26,6 +26,11 @@ pub struct Progress {
     pub errors: Mutex<Vec<String>>,
     /// Per worker, the file it's on and that file's size; `None` while it waits for the next one.
     pub working: std::sync::Arc<Mutex<Vec<Option<(String, u64)>>>>,
+    /// Stop, as a pause: no new files start, and the pass ends (`cancel`) once the files in work
+    /// are done. Cleared before then, the pass carries on.
+    pub pause: AtomicBool,
+    /// Files being compressed right now.
+    pub in_flight: std::sync::atomic::AtomicUsize,
     pub cancel: AtomicBool,
     pub done: AtomicBool,
 }
@@ -54,6 +59,19 @@ pub struct Snapshot {
 }
 
 impl Progress {
+    /// While paused: once nothing is in work any more, the pass ends for real. Returns whether the
+    /// pass should wait (paused, files still in work).
+    pub fn hold(&self) -> bool {
+        if !self.pause.load(Relaxed) || self.cancel.load(Relaxed) {
+            return false;
+        }
+        if self.in_flight.load(Relaxed) == 0 {
+            self.cancel.store(true, Relaxed);
+            return false;
+        }
+        true
+    }
+
     pub fn add_saved(&self, root: &str, bytes: u64) {
         self.saved.fetch_add(bytes, Relaxed);
         *self.saved_by_root.lock().unwrap().entry(root.to_string()).or_default() += bytes;

@@ -72,12 +72,19 @@ pub fn run(
                     super::priority::background_thread();
                 }
                 for job in rx {
+                    // Paused by Stop: this worker holds on to its next file until the stop is
+                    // taken back, or ends the pass once no file is in work any more.
+                    while progress.hold() {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     if progress.cancel.load(Relaxed) {
                         continue;
                     }
+                    progress.in_flight.fetch_add(1, Relaxed);
                     progress.working.lock().unwrap()[worker] = Some((job.path.to_string_lossy().into_owned(), job.size));
                     handle(&job, &roots[job.root], &tally[job.root], progress, skip);
                     progress.working.lock().unwrap()[worker] = None;
+                    progress.in_flight.fetch_sub(1, Relaxed);
                 }
                 busy_workers.fetch_sub(1, Relaxed);
             });
@@ -97,6 +104,7 @@ pub fn run(
         drop(tx);
         // The last queued files can be large: keep saving until the workers are done.
         while busy_workers.load(Relaxed) > 0 {
+            progress.hold();
             std::thread::sleep(Duration::from_millis(250));
             ticker.tick();
         }
@@ -184,6 +192,10 @@ fn walk(
     let skipped_types = crate::store::Config::load().skipped_types();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        while progress.hold() {
+            std::thread::sleep(Duration::from_millis(100));
+            ticker.tick();
+        }
         if progress.cancel.load(Relaxed) {
             return false;
         }
