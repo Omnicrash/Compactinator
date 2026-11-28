@@ -547,6 +547,7 @@ impl App {
             ui.label(RichText::new(if cfg!(windows) { "Runs when the PC is idle" } else { "Runs when the Mac is idle" }).color(pal().schedule).small());
         }
         let last = match &self.last_run {
+            _ if running => "Compactinating\u{2026}".to_string(),
             Some(r) => format!("Last compactinated {}, {} saved", r.ended, format_size(r.saved)),
             None => "Not compactinated yet".into(),
         };
