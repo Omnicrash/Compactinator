@@ -212,6 +212,8 @@ struct App {
     /// Background checks of how compressed each drive already is.
     surveys: std::collections::HashMap<char, Arc<crate::survey::Survey>>,
     surveys_running: bool,
+    /// The finished pass's results have been picked up.
+    pass_handled: bool,
 }
 
 /// Preview only: the scroll positions still to capture and the slices taken so far.
@@ -253,6 +255,7 @@ impl App {
             fitted: None,
             surveys,
             surveys_running: true,
+            pass_handled: false,
         }
     }
 
@@ -297,6 +300,7 @@ impl App {
             fitted: None,
             surveys: Default::default(),
             surveys_running: false,
+            pass_handled: false,
         }
     }
 
@@ -347,6 +351,7 @@ impl App {
         let targets = scope::targets(&ids, &self.drives);
         let progress = Arc::new(Progress::default());
         self.progress = Some(progress.clone());
+        self.pass_handled = false;
         self.message = None;
         self.show_errors = false;
         std::thread::spawn(move || {
@@ -544,7 +549,9 @@ impl App {
             self.progress_card(ui, &p, running);
             if running {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
-            } else if p.done.load(Relaxed) && self.preview.is_none() && self.last_run.as_ref().is_none_or(|r| r.ended != crate::summary(&p).ended) {
+            } else if p.done.load(Relaxed) && self.preview.is_none() && !self.pass_handled {
+                // Once per pass: pick up its results and recheck the drives it went through.
+                self.pass_handled = true;
                 self.last_run = LastRun::load();
                 self.stats = crate::store::load_stats();
                 // Check the drives that were compressed again, so their bars catch up.
