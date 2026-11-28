@@ -70,6 +70,54 @@ fn system_folders(root: &Path) -> Vec<Folder> {
             out.push(Folder { label: label.to_string(), paths });
         }
     }
+    // A top folder named like a standard row (a `C:\\Documents`) would share its id: left out.
+    let own: Vec<Folder> = own_folders(root).into_iter().filter(|f| !out.iter().any(|o| o.label.eq_ignore_ascii_case(&f.label))).collect();
+    out.extend(own);
+    out
+}
+
+/// Folders at the top of the Windows drive that belong to Windows, apps or protected game
+/// installs, or that already have a row of their own.
+const NOT_OWN_FOLDERS: [&str; 14] = [
+    "Windows",
+    "Program Files",
+    "Program Files (x86)",
+    "ProgramData",
+    "Users",
+    "Recovery",
+    "PerfLogs",
+    "Config.Msi",
+    "Boot",
+    "EFI",
+    "System Volume Information",
+    "WindowsApps",
+    "XboxGames",
+    "Intel",
+];
+
+const ATTR_HIDDEN: u32 = 0x2;
+const ATTR_SYSTEM: u32 = 0x4;
+const ATTR_REPARSE: u32 = 0x400;
+
+/// People's own folders at the top of the Windows drive (`C:\\GameDev`): everything that isn't
+/// Windows', hidden, a system folder or a junction.
+fn own_folders(root: &Path) -> Vec<Folder> {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut out: Vec<Folder> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = e.metadata() else { return false };
+            meta.is_dir()
+                && meta.file_attributes() & (ATTR_HIDDEN | ATTR_SYSTEM | ATTR_REPARSE) == 0
+                && !name.starts_with('$')
+                && !name.starts_with('.')
+                && !NOT_OWN_FOLDERS.iter().any(|n| n.eq_ignore_ascii_case(&name))
+        })
+        .map(|e| Folder { label: e.file_name().to_string_lossy().into_owned(), paths: vec![e.path()] })
+        .collect();
+    out.sort_by_key(|f| f.label.to_lowercase());
     out
 }
 

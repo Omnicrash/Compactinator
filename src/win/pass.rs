@@ -212,7 +212,10 @@ fn walk(
             }
             let path = entry.path();
             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if (on_system_drive && ext == "sys") || SKIPPED_EXTENSIONS.contains(&ext.as_str()) {
+            if (on_system_drive && ext == "sys")
+                || SKIPPED_EXTENSIONS.contains(&ext.as_str())
+                || crate::pass::VIDEO_EXTENSIONS.contains(&ext.as_str())
+            {
                 continue;
             }
             let mut job = Job { path, root: root_index, size, time: meta.last_write_time() };

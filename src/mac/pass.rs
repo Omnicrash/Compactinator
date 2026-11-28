@@ -105,6 +105,7 @@ pub fn run(
                     || super::is_cloud_only(&meta)
                     || meta.nlink() > 1
                     || SKIPPED_EXTENSIONS.contains(&ext.as_str())
+                    || crate::pass::VIDEO_EXTENSIONS.contains(&ext.as_str())
                     || has_database_companion(&path)
                 {
                     continue;
