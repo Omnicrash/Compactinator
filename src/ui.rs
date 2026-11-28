@@ -364,7 +364,10 @@ impl App {
             let mut checkpoint = || {
                 let _ = skip.lock().unwrap().save();
             };
-            pass::run(&targets, crate::worker_threads(false), false, &progress, &skip, &mut checkpoint);
+            // The pass runs in background mode, like the scheduled one, so the PC stays responsive;
+            // only its threads, so the window keeps normal priority.
+            crate::priority::background_thread();
+            pass::run(&targets, crate::worker_threads(false), true, &progress, &skip, &mut checkpoint);
             let _ = skip.into_inner().unwrap().save();
             let _ = crate::summary(&progress).save();
             progress.done.store(true, Relaxed);
