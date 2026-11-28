@@ -26,7 +26,7 @@ pub struct Palette {
     weak: Color32,
     accent: Color32,
     accent_dark: Color32,
-    /// The title, drive letters, checkboxes and the Compactinate button.
+    /// Drive letters, checkboxes and the Compactinate button.
     mark: Color32,
     mark_dark: Color32,
     used: Color32,
@@ -478,8 +478,6 @@ impl App {
 
     fn content(&mut self, ui: &mut egui::Ui) {
         let running = self.running();
-        ui.label(RichText::new("Compactinator").font(bold(24.0)).color(pal().mark));
-        ui.add_space(10.0);
 
         let mut changed = false;
         let mut task_changed = false;
