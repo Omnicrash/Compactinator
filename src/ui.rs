@@ -103,6 +103,9 @@ const PREVIEW_ZOOM: f32 = 4.8;
 /// The width the preview lays out at, in points, as the window opens by default.
 const PREVIEW_WIDTH: f32 = 600.0;
 
+/// How many files in work the progress card shows at once; more scroll.
+const WORKING_LINES: usize = 6;
+
 /// A preview that hasn't finished by then closes anyway.
 const PREVIEW_TIME_LIMIT: f64 = 20.0;
 
@@ -448,17 +451,24 @@ impl App {
             });
             if running {
                 ui.add_space(4.0);
-                // One line per worker: the file it's on and its size, so a slow big file is visible.
-                let working: Vec<(String, u64)> = p.working.lock().unwrap().iter().flatten().cloned().collect();
-                for (path, size) in working {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format_size(size)).color(pal().weak).small());
-                            ui.add(egui::Label::new(RichText::new(path).color(pal().weak).small()).truncate());
-                        });
-                    });
-                }
                 activity_bar(ui);
+                ui.add_space(2.0);
+                // One line per file in work, in a list of fixed height, so the window doesn't jump
+                // as files come and go; it scrolls when more are in work than fit.
+                let working: Vec<(String, u64)> = p.working.lock().unwrap().iter().flatten().cloned().collect();
+                let line = ui.text_style_height(&egui::TextStyle::Small) + ui.spacing().item_spacing.y;
+                let height = line * WORKING_LINES as f32;
+                egui::ScrollArea::vertical().id_salt("working").max_height(height).min_scrolled_height(height).show(ui, |ui| {
+                    ui.set_min_height(height);
+                    for (path, size) in working {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(format_size(size)).color(pal().weak).small());
+                                ui.add(egui::Label::new(RichText::new(path).color(pal().weak).small()).truncate());
+                            });
+                        });
+                    }
+                });
             }
             let errors = p.error_count.load(Relaxed);
             if errors > 0 {
