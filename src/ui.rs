@@ -441,10 +441,7 @@ impl App {
 
     fn content(&mut self, ui: &mut egui::Ui) {
         let running = self.running();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Compactinator").font(bold(24.0)).color(pal().mark));
-            ui.label(RichText::new("LZX").color(pal().weak));
-        });
+        ui.label(RichText::new("Compactinator").font(bold(24.0)).color(pal().mark));
         ui.add_space(10.0);
 
         let mut changed = false;
