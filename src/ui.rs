@@ -8,8 +8,8 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::pass::{self, Progress};
-use crate::priority::PassLock;
-use crate::schedule;
+use crate::platform::priority::PassLock;
+use crate::platform::schedule;
 use crate::scope::{self, Drive, format_size};
 use crate::store::{Config, Frequency, LastRun, RootStats, SkipList};
 
@@ -210,7 +210,7 @@ struct App {
     /// The height last asked of the window, so it isn't asked again every frame.
     fitted: Option<f32>,
     /// Background checks of how compressed each drive already is.
-    surveys: std::collections::HashMap<char, Arc<crate::survey::Survey>>,
+    surveys: std::collections::HashMap<String, Arc<crate::survey::Survey>>,
     surveys_running: bool,
     /// The finished pass's results have been picked up.
     pass_handled: bool,
@@ -239,7 +239,7 @@ impl App {
         }
         let config = Config::load();
         let drives = scope::drives();
-        let surveys = drives.iter().map(|d| (d.letter, crate::survey::start(d.letter))).collect();
+        let surveys = drives.iter().map(|d| (d.id.clone(), crate::survey::start(d.root.clone(), d.stats_key()))).collect();
         App {
             drives,
             picks: config.picks.iter().cloned().collect(),
@@ -266,9 +266,9 @@ impl App {
             .map(|l| scope::Folder { label: l.into(), paths: Vec::new() })
             .to_vec();
         let drives = vec![
-            Drive { letter: 'C', label: String::new(), size: 930 * gb, free: 226 * gb, system: true, folders },
-            Drive { letter: 'D', label: "Data".into(), size: 3726 * gb, free: 480 * gb, system: false, folders: Vec::new() },
-            Drive { letter: 'E', label: "Games".into(), size: 1863 * gb, free: 403 * gb, system: false, folders: Vec::new() },
+            sample_drive('C', "", 930 * gb, 226 * gb, folders),
+            sample_drive('D', "Data", 3726 * gb, 480 * gb, Vec::new()),
+            sample_drive('E', "Games", 1863 * gb, 403 * gb, Vec::new()),
         ];
         let picks: HashSet<String> =
             ["C:\\Program Files", "C:\\Program Files (x86)", "C:\\AppData", "D:\\"].map(String::from).into();
@@ -310,14 +310,13 @@ impl App {
 
     /// What compression saves on a drive, and whether that's still being checked. Shows the last
     /// finished check, or the running total when there's none yet.
-    fn drive_saved(&self, letter: char) -> (u64, bool) {
-        let key = format!("{}:\\", letter.to_ascii_lowercase());
-        let cached = self.stats.get(&key).map(|s| s.saved);
+    fn drive_saved(&self, d: &Drive) -> (u64, bool) {
+        let cached = self.stats.get(&d.stats_key()).map(|s| s.saved);
         if self.preview.is_some() {
-            let prefix = format!("{}:", letter.to_ascii_lowercase());
+            let prefix = d.id.to_lowercase();
             return (self.stats.iter().filter(|(r, _)| r.starts_with(&prefix)).map(|(_, s)| s.saved).sum(), false);
         }
-        match self.surveys.get(&letter) {
+        match self.surveys.get(&d.id) {
             Some(s) if s.running.load(Relaxed) => (cached.unwrap_or_else(|| s.saved.load(Relaxed)), true),
             _ => (cached.unwrap_or(0), false),
         }
@@ -328,11 +327,7 @@ impl App {
     }
 
     fn row_ids(d: &Drive) -> Vec<String> {
-        if d.system {
-            d.folders.iter().map(|f| format!("{}:\\{}", d.letter, f.label)).collect()
-        } else {
-            vec![format!("{}:\\", d.letter)]
-        }
+        d.row_ids()
     }
 
     fn tick_of(&self, ids: &[String]) -> Tick {
@@ -370,7 +365,7 @@ impl App {
             };
             // The pass runs in background mode, like the scheduled one, so the PC stays responsive;
             // only its threads, so the window keeps normal priority.
-            crate::priority::background_thread();
+            crate::platform::priority::background_thread();
             pass::run(&targets, crate::worker_threads(false), true, &progress, &skip, &mut checkpoint);
             let _ = skip.into_inner().unwrap().save();
             let _ = crate::summary(&progress).save();
@@ -409,14 +404,14 @@ impl App {
                     self.set_picks(&ids, tick != Tick::On);
                     changed = true;
                 }
-                badge(ui, d.letter);
+                badge(ui, &d.badge);
                 let name = if d.system { "System".to_string() } else if d.label.is_empty() { "Local disk".into() } else { d.label.clone() };
                 ui.label(RichText::new(name).font(bold(16.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("{} free of {}", format_size(d.free), format_size(d.size))).color(pal().weak));
                 });
             });
-            let (saved, checking) = self.drive_saved(d.letter);
+            let (saved, checking) = self.drive_saved(d);
             let total = d.size.max(1) as f32;
             usage_bar(ui, d.size.saturating_sub(d.free) as f32 / total, saved as f32 / total);
             if saved > 0 || checking {
@@ -575,7 +570,7 @@ impl App {
                 // Check the drives that were compressed again, so their bars catch up.
                 for d in &self.drives {
                     if self.tick_of(&Self::row_ids(d)) != Tick::Off {
-                        self.surveys.insert(d.letter, crate::survey::start(d.letter));
+                        self.surveys.insert(d.id.clone(), crate::survey::start(d.root.clone(), d.stats_key()));
                     }
                 }
             }
@@ -714,6 +709,19 @@ fn stitch(tiles: &[(Vec2, Arc<egui::ColorImage>)], view: Vec2, content: Vec2, pp
     out
 }
 
+fn sample_drive(letter: char, label: &str, size: u64, free: u64, folders: Vec<scope::Folder>) -> Drive {
+    Drive {
+        id: format!("{letter}:"),
+        badge: format!("{letter}:"),
+        label: label.into(),
+        root: format!("{letter}:\\").into(),
+        size,
+        free,
+        system: !folders.is_empty(),
+        folders,
+    }
+}
+
 /// One button of the Off / Daily / Weekly / Monthly choice. Off shows neutral when picked.
 fn segment(ui: &mut egui::Ui, label: &str, selected: bool, active: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.0), Color32::WHITE);
@@ -769,10 +777,10 @@ fn check(ui: &mut egui::Ui, tick: Tick, enabled: bool) -> egui::Response {
 }
 
 
-fn badge(ui: &mut egui::Ui, letter: char) {
+fn badge(ui: &mut egui::Ui, text: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(34.0, 24.0), Sense::hover());
     ui.painter().rect_filled(rect, 6.0, pal().mark_dark);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("{letter}:"), bold(15.0), pal().mark);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, bold(15.0), pal().mark);
 }
 
 /// Used space, then the space compressing freed, on the empty track.

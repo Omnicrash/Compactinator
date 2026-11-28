@@ -1,18 +1,21 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(target_os = "macos")]
+mod mac;
 mod pass;
-mod priority;
-mod schedule;
+mod platform;
 mod scope;
 mod store;
 mod survey;
 mod ui;
-mod wof;
+#[cfg(windows)]
+mod win;
 
 use std::sync::Mutex;
 
 use pass::Progress;
-use priority::PassLock;
+use platform::priority::{self, PassLock};
+use platform::schedule;
 use store::{Config, LastRun, SkipList};
 
 fn main() {
@@ -21,11 +24,12 @@ fn main() {
         Some("--weekly") => weekly(),
         Some("--pass") => std::process::exit(pass_folders(&args[1..])),
         // Read-only: what a file's samples compress to, to check the skip test against reality.
+        #[cfg(windows)]
         Some("--sample") => {
             for f in &args[1..] {
                 let p = std::path::Path::new(f);
                 let len = std::fs::metadata(p).map_or(0, |m| m.len());
-                match wof::sample_ratio(p, len) {
+                match win::wof::sample_ratio(p, len) {
                     Ok(r) => println!("{:.1}%\t{f}", r * 100.0),
                     Err(e) => println!("error {e}\t{f}"),
                 }
