@@ -5,6 +5,7 @@ mod priority;
 mod schedule;
 mod scope;
 mod store;
+mod survey;
 mod ui;
 mod wof;
 

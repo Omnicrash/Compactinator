@@ -51,7 +51,7 @@ pub const SCHEMES: [(&str, Palette); 4] = [
         bg: hex(0x10151d), card: hex(0x172030), edge: hex(0x22304a), track: hex(0x1c2840),
         text: hex(0xe3ebf7), weak: hex(0x8da0bd),
         accent: hex(0x5aa9ff), accent_dark: hex(0x0c2142), mark: hex(0x3ec1ae), mark_dark: hex(0x0c2a26), used: hex(0x3a6fc4), saved: hex(0x7fe0f0),
-        schedule: hex(0xf39a7b), schedule_dark: hex(0x3a1c12), warn: hex(0xf3c46b),
+        schedule: hex(0x9f8cf0), schedule_dark: hex(0x1e143d), warn: hex(0xf3c46b),
     }),
     ("emerald", Palette {
         bg: hex(0x111712), card: hex(0x19221b), edge: hex(0x26342a), track: hex(0x1f2b22),
@@ -206,6 +206,9 @@ struct App {
     capture: Capture,
     /// The height last asked of the window, so it isn't asked again every frame.
     fitted: Option<f32>,
+    /// Background checks of how compressed each drive already is.
+    surveys: std::collections::HashMap<char, Arc<crate::survey::Survey>>,
+    surveys_running: bool,
 }
 
 /// Preview only: the scroll positions still to capture and the slices taken so far.
@@ -230,8 +233,10 @@ impl App {
             let _ = schedule::copy_exe();
         }
         let config = Config::load();
+        let drives = scope::drives();
+        let surveys = drives.iter().map(|d| (d.letter, crate::survey::start(d.letter))).collect();
         App {
-            drives: scope::drives(),
+            drives,
             picks: config.picks.iter().cloned().collect(),
             config,
             scheduled,
@@ -243,6 +248,8 @@ impl App {
             preview: None,
             capture: Capture::default(),
             fitted: None,
+            surveys,
+            surveys_running: true,
         }
     }
 
@@ -285,13 +292,24 @@ impl App {
             preview,
             capture: Capture::default(),
             fitted: None,
+            surveys: Default::default(),
+            surveys_running: false,
         }
     }
 
-    /// What compressing has freed on a drive, from the last complete pass over each of its folders.
-    fn drive_saved(&self, letter: char) -> u64 {
-        let prefix = format!("{}:", letter.to_ascii_lowercase());
-        self.stats.iter().filter(|(r, _)| r.starts_with(&prefix)).map(|(_, s)| s.saved).sum()
+    /// What compression saves on a drive, and whether that's still being checked. Shows the last
+    /// finished check, or the running total when there's none yet.
+    fn drive_saved(&self, letter: char) -> (u64, bool) {
+        let key = format!("{}:\\", letter.to_ascii_lowercase());
+        let cached = self.stats.get(&key).map(|s| s.saved);
+        if self.preview.is_some() {
+            let prefix = format!("{}:", letter.to_ascii_lowercase());
+            return (self.stats.iter().filter(|(r, _)| r.starts_with(&prefix)).map(|(_, s)| s.saved).sum(), false);
+        }
+        match self.surveys.get(&letter) {
+            Some(s) if s.running.load(Relaxed) => (cached.unwrap_or_else(|| s.saved.load(Relaxed)), true),
+            _ => (cached.unwrap_or(0), false),
+        }
     }
 
     fn running(&self) -> bool {
@@ -383,11 +401,18 @@ impl App {
                     ui.label(RichText::new(format!("{} free of {}", format_size(d.free), format_size(d.size))).color(pal().weak));
                 });
             });
-            let saved = self.drive_saved(d.letter);
+            let (saved, checking) = self.drive_saved(d.letter);
             let total = d.size.max(1) as f32;
             usage_bar(ui, d.size.saturating_sub(d.free) as f32 / total, saved as f32 / total);
-            if saved > 0 {
-                ui.label(RichText::new(format!("{} saved", format_size(saved))).color(bar_colors().1).small());
+            if saved > 0 || checking {
+                ui.horizontal(|ui| {
+                    if saved > 0 {
+                        ui.label(RichText::new(format!("{} saved", format_size(saved))).color(bar_colors().1).small());
+                    }
+                    if checking {
+                        ui.label(RichText::new("Checking\u{2026}").color(pal().weak).small());
+                    }
+                });
             }
             if d.system {
                 ui.add_space(4.0);
@@ -488,7 +513,7 @@ impl App {
                     self.scheduled = pick.is_some();
                     changed = true;
                 }
-                ui.label(RichText::new("Auto-compress").color(if self.scheduled { pal().schedule } else { pal().text }));
+                ui.label(RichText::new("Auto-compress").color(pal().schedule));
             });
         });
 
@@ -503,6 +528,15 @@ impl App {
         };
         ui.label(RichText::new(last).color(pal().weak).small());
 
+        let any_checking = self.surveys.values().any(|s| s.running.load(Relaxed));
+        if any_checking {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        if self.surveys_running && !any_checking {
+            self.stats = crate::store::load_stats();
+        }
+        self.surveys_running = any_checking;
+
         if let Some(p) = self.progress.clone() {
             ui.add_space(10.0);
             self.progress_card(ui, &p, running);
@@ -511,6 +545,12 @@ impl App {
             } else if p.done.load(Relaxed) && self.preview.is_none() && self.last_run.as_ref().is_none_or(|r| r.ended != crate::summary(&p).ended) {
                 self.last_run = LastRun::load();
                 self.stats = crate::store::load_stats();
+                // Check the drives that were compressed again, so their bars catch up.
+                for d in &self.drives {
+                    if self.tick_of(&Self::row_ids(d)) != Tick::Off {
+                        self.surveys.insert(d.letter, crate::survey::start(d.letter));
+                    }
+                }
             }
         }
         if let Some(m) = &self.message {
