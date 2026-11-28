@@ -519,8 +519,7 @@ impl App {
 
         ui.add_space(6.0);
         if self.scheduled {
-            let every = self.config.frequency.word();
-            ui.label(RichText::new(format!("Runs when the PC is idle, at most once a {every}")).color(pal().schedule).small());
+            ui.label(RichText::new("Runs when the PC is idle").color(pal().schedule).small());
         }
         let last = match &self.last_run {
             Some(r) => format!("Last compactinated {}, {} saved", r.ended, format_size(r.saved)),

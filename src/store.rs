@@ -29,13 +29,6 @@ impl Frequency {
         }
     }
 
-    pub fn word(self) -> &'static str {
-        match self {
-            Frequency::Daily => "day",
-            Frequency::Weekly => "week",
-            Frequency::Monthly => "month",
-        }
-    }
 }
 
 pub fn now_secs() -> u64 {
