@@ -1,0 +1,259 @@
+//! One compression pass over a set of folders: `compact /c /s /a /i /exe:lzx`, skipping files
+//! that are already compressed or that didn't shrink last time.
+
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::store::{RootStats, SkipList, path_key};
+use crate::wof::{self, Outcome, State};
+
+const ATTR_COMPRESSED: u32 = 0x800;
+const ATTR_ENCRYPTED: u32 = 0x4000;
+const ATTR_OFFLINE: u32 = 0x1000;
+const ATTR_REPARSE: u32 = 0x400;
+const ATTR_SPARSE: u32 = 0x200;
+const ATTR_RECALL_ON_OPEN: u32 = 0x4_0000;
+const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+
+/// Files this small can't get smaller on disk.
+const MIN_SIZE: u64 = 4096;
+const MAX_LISTED_ERRORS: usize = 1000;
+
+/// Folders at a drive's root that hold system or boot data, on any drive.
+const SKIPPED_ROOT_DIRS: [&str; 5] = ["System Volume Information", "Boot", "EFI", "Recovery", "$WINDOWS.~BT"];
+/// Files at a drive's root that boot Windows or that Windows keeps open.
+const SKIPPED_ROOT_FILES: [&str; 6] = ["bootmgr", "BOOTNXT", "pagefile.sys", "swapfile.sys", "hiberfil.sys", "DumpStack.log.tmp"];
+/// Folders skipped anywhere: Store apps, which Windows checks file by file.
+const SKIPPED_DIRS: [&str; 1] = ["WindowsApps"];
+/// Virtual machine disks and their saved state: Windows won't mount a compressed virtual disk,
+/// and a write would decompress the whole file.
+const SKIPPED_EXTENSIONS: [&str; 11] = ["vhdx", "vhd", "avhdx", "vmdk", "vdi", "qcow2", "vmem", "vmsn", "vmss", "vmrs", "vmgs"];
+
+/// How often a running pass saves what it has learned, so a hard stop loses little.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
+
+pub struct Target {
+    pub path: PathBuf,
+    /// Inside a drive that holds Windows: drivers (`.sys`) are left alone, since some load at boot.
+    pub on_system_drive: bool,
+}
+
+#[derive(Default)]
+pub struct Progress {
+    pub checked: AtomicU64,
+    pub compressed: AtomicU64,
+    pub saved: AtomicU64,
+    pub error_count: AtomicU64,
+    pub errors: Mutex<Vec<String>>,
+    pub current: Mutex<String>,
+    pub cancel: AtomicBool,
+    pub done: AtomicBool,
+}
+
+struct Job {
+    path: PathBuf,
+    root: usize,
+    size: u64,
+    time: u64,
+}
+
+/// Calls `checkpoint` about once a minute while the pass runs.
+pub fn run(
+    targets: &[Target],
+    threads: usize,
+    background: bool,
+    progress: &Progress,
+    skip: &Mutex<SkipList>,
+    checkpoint: &mut dyn FnMut(),
+) {
+    let roots: Vec<String> = targets.iter().map(|t| t.path.to_string_lossy().to_lowercase()).collect();
+    let tally: Vec<(AtomicU64, AtomicU64)> = roots.iter().map(|_| Default::default()).collect();
+    let (tx, rx) = crossbeam_channel::bounded::<Job>(threads * 64);
+    let mut complete = vec![true; targets.len()];
+
+    let busy_workers = AtomicUsize::new(threads.max(1));
+    std::thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            let rx = rx.clone();
+            let roots = &roots;
+            let tally = &tally;
+            let busy_workers = &busy_workers;
+            s.spawn(move || {
+                if background {
+                    crate::priority::background_thread();
+                }
+                for job in rx {
+                    if progress.cancel.load(Relaxed) {
+                        continue;
+                    }
+                    handle(&job, &roots[job.root], &tally[job.root], progress, skip);
+                }
+                busy_workers.fetch_sub(1, Relaxed);
+            });
+        }
+        drop(rx);
+        let every = std::env::var("COMPACTINATOR_CHECKPOINT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(CHECKPOINT_EVERY);
+        let mut ticker = Ticker { last: Instant::now(), every, checkpoint };
+        for (i, t) in targets.iter().enumerate() {
+            if !walk(&t.path, i, t.on_system_drive, &tx, progress, &mut ticker) {
+                complete[i] = false;
+            }
+        }
+        drop(tx);
+        // The last queued files can be large: keep saving until the workers are done.
+        while busy_workers.load(Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+            ticker.tick();
+        }
+    });
+
+    let mut skip = skip.lock().unwrap();
+    let mut stats = crate::store::load_stats();
+    for (i, root) in roots.iter().enumerate() {
+        if complete[i] && !progress.cancel.load(Relaxed) {
+            skip.finish_root(root);
+            stats.insert(root.clone(), RootStats { on_disk: tally[i].0.load(Relaxed), saved: tally[i].1.load(Relaxed) });
+        }
+    }
+    let _ = crate::store::save_stats(&stats);
+}
+
+/// `tally` adds up, for the root, the on-disk size of its compressed files and what they saved.
+fn handle(job: &Job, root: &str, tally: &(AtomicU64, AtomicU64), progress: &Progress, skip: &Mutex<SkipList>) {
+    *progress.current.lock().unwrap() = job.path.to_string_lossy().into_owned();
+    let key = path_key(&job.path);
+    if skip.lock().unwrap().contains(root, key, job.size, job.time) {
+        return;
+    }
+    let count = |on_disk: u64| {
+        tally.0.fetch_add(on_disk, Relaxed);
+        tally.1.fetch_add(job.size.saturating_sub(on_disk), Relaxed);
+    };
+    match wof::state(&job.path) {
+        Ok(State::Plain) => {}
+        Ok(State::Wof(_)) => {
+            if let Some(on_disk) = wof::size_on_disk(&job.path) {
+                count(on_disk);
+            }
+            return;
+        }
+        Ok(State::OtherProvider) => return,
+        Err(e) => return error(progress, &job.path, &e),
+    }
+    match wof::compress(&job.path) {
+        Ok(Outcome::Compressed) => {
+            progress.compressed.fetch_add(1, Relaxed);
+            if let Some(on_disk) = wof::size_on_disk(&job.path) {
+                progress.saved.fetch_add(job.size.saturating_sub(on_disk), Relaxed);
+                count(on_disk);
+            }
+        }
+        Ok(Outcome::NotBeneficial) => skip.lock().unwrap().insert(root, key, job.size, job.time),
+        Err(e) => error(progress, &job.path, &e),
+    }
+}
+
+fn error(progress: &Progress, path: &Path, e: &std::io::Error) {
+    progress.error_count.fetch_add(1, Relaxed);
+    let mut list = progress.errors.lock().unwrap();
+    if list.len() < MAX_LISTED_ERRORS {
+        list.push(format!("{} - {e}", path.display()));
+    }
+}
+
+/// Goes through one folder tree and queues every file worth trying. Returns false when stopped.
+fn walk(
+    root: &Path,
+    root_index: usize,
+    on_system_drive: bool,
+    tx: &crossbeam_channel::Sender<Job>,
+    progress: &Progress,
+    ticker: &mut Ticker,
+) -> bool {
+    let is_drive_root = root.parent().is_none();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if progress.cancel.load(Relaxed) {
+            return false;
+        }
+        ticker.tick();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                error(progress, &dir, &e);
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let attrs = meta.file_attributes();
+            // Links and junctions are never followed: they could lead outside the allowed folders.
+            if attrs & ATTR_REPARSE != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                if is_drive_root && dir == root && SKIPPED_ROOT_DIRS.iter().any(|n| entry.file_name().eq_ignore_ascii_case(n)) {
+                    continue;
+                }
+                if SKIPPED_DIRS.iter().any(|n| entry.file_name().eq_ignore_ascii_case(n)) {
+                    continue;
+                }
+                stack.push(entry.path());
+                continue;
+            }
+            if is_drive_root && dir == root && SKIPPED_ROOT_FILES.iter().any(|n| entry.file_name().eq_ignore_ascii_case(n)) {
+                continue;
+            }
+            progress.checked.fetch_add(1, Relaxed);
+            let size = meta.len();
+            if size <= MIN_SIZE
+                || attrs & (ATTR_COMPRESSED | ATTR_ENCRYPTED | ATTR_SPARSE | ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0
+            {
+                continue;
+            }
+            let path = entry.path();
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if (on_system_drive && ext == "sys") || SKIPPED_EXTENSIONS.contains(&ext.as_str()) {
+                continue;
+            }
+            let mut job = Job { path, root: root_index, size, time: meta.last_write_time() };
+            // Waits for a free worker, still saving progress and noticing Stop meanwhile.
+            loop {
+                match tx.send_timeout(job, Duration::from_secs(1)) {
+                    Ok(()) => break,
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(j)) => {
+                        if progress.cancel.load(Relaxed) {
+                            return false;
+                        }
+                        ticker.tick();
+                        job = j;
+                    }
+                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+struct Ticker<'a> {
+    last: Instant,
+    every: Duration,
+    checkpoint: &'a mut dyn FnMut(),
+}
+
+impl Ticker<'_> {
+    fn tick(&mut self) {
+        if self.last.elapsed() >= self.every {
+            (self.checkpoint)();
+            self.last = Instant::now();
+        }
+    }
+}
