@@ -492,7 +492,11 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if running {
-                if big_button(ui, "Stop", pal().warn, true).clicked() {
+                // After Stop, each worker still finishes the file it's on, which can take a while
+                // for a big file: show that, instead of a button that seems to do nothing.
+                let stopping = self.progress.as_ref().is_some_and(|p| p.cancel.load(Relaxed));
+                let label = if stopping { "Stopping\u{2026}" } else { "Stop" };
+                if big_button(ui, label, pal().warn, !stopping).clicked() {
                     if let Some(p) = &self.progress {
                         p.cancel.store(true, Relaxed);
                     }
