@@ -26,7 +26,7 @@ pub struct Palette {
     weak: Color32,
     accent: Color32,
     accent_dark: Color32,
-    /// The title and drive letters.
+    /// The title, drive letters and the Compactinate button.
     mark: Color32,
     mark_dark: Color32,
     used: Color32,
@@ -463,7 +463,7 @@ impl App {
                         p.cancel.store(true, Relaxed);
                     }
                 }
-            } else if big_button(ui, "Compactinate", pal().accent, !self.picks.is_empty()).clicked() {
+            } else if big_button(ui, "Compactinate", pal().mark, !self.picks.is_empty()).clicked() {
                 self.start();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
