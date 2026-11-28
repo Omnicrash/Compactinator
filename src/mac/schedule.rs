@@ -91,3 +91,45 @@ fn plist(exe: &Path) -> String {
 "#
     )
 }
+
+/// How often the scheduled job looks for an update.
+const UPDATE_CHECK_EVERY: u64 = 86_400;
+
+/// Run by the scheduled job, as admin: keeps its own copy of the program current, so scheduled
+/// passes don't go on running an old version after the app was updated. At most once a day, only
+/// when update checks are on, and only a download signed with the release key. When it updates,
+/// it starts the new program in its place and doesn't return.
+pub fn update_self(args: &[String]) {
+    if !crate::store::Config::load().check_updates.unwrap_or(true) {
+        return;
+    }
+    let stamp = super::state_dir().join("update-check");
+    let last = std::fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+    let now = crate::store::now_secs();
+    if now.saturating_sub(last) < UPDATE_CHECK_EVERY || super::ensure_state_dir().is_err() {
+        return;
+    }
+    let _ = std::fs::write(&stamp, now.to_string());
+    let Ok(Some(release)) = crate::update::check() else { return };
+    let zip = super::state_dir().join("update.zip");
+    let unpacked = super::state_dir().join("update");
+    if crate::update::download(&release, &zip).is_err() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&unpacked);
+    let ok = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&unpacked).status();
+    let _ = std::fs::remove_file(&zip);
+    let new_exe = unpacked.join("Compactinator.app/Contents/MacOS/compactinator");
+    if !ok.is_ok_and(|s| s.success()) || !new_exe.is_file() {
+        let _ = std::fs::remove_dir_all(&unpacked);
+        return;
+    }
+    let tmp = install_dir().join("compactinator.new");
+    let replaced = std::fs::copy(&new_exe, &tmp).is_ok() && std::fs::rename(&tmp, installed_exe()).is_ok();
+    let _ = std::fs::remove_dir_all(&unpacked);
+    if replaced {
+        use std::os::unix::process::CommandExt;
+        // Only returns when starting the new program failed; then this one carries on.
+        let _ = std::process::Command::new(installed_exe()).args(args).exec();
+    }
+}

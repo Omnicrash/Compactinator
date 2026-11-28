@@ -79,6 +79,10 @@ pub fn worker_threads(background: bool) -> usize {
 const MAC_IDLE_BEFORE: u64 = 600;
 
 fn weekly() {
+    // The scheduled copy on a Mac can't be refreshed by the app (it belongs to admin), so it
+    // updates itself.
+    #[cfg(target_os = "macos")]
+    mac::schedule::update_self(&["--weekly".to_string()]);
     let config = Config::load();
     if let Some(last) = LastRun::load()
         && last.finished
