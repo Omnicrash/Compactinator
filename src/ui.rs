@@ -278,7 +278,11 @@ impl App {
         p.saved.store(48 * gb + (300 << 20), Relaxed);
         p.error_count.store(12, Relaxed);
         p.done.store(true, Relaxed);
-        *p.current.lock().unwrap() = "D:\\Emulators\\Playstation 5\\games\\Grand Theft Auto VI\\sce_module\\libc.prx".into();
+        *p.working.lock().unwrap() = vec![
+            Some(("D:\\Emulators\\Playstation 5\\games\\Grand Theft Auto VI\\sce_module\\libc.prx".into(), 2 << 20)),
+            Some(("D:\\AI\\vits\\checkpoint_best_legacy_500.pt".into(), 520 << 20)),
+            None,
+        ];
         App {
             drives,
             config: Config { frequency: Frequency::Weekly, ..Default::default() },
@@ -454,8 +458,16 @@ impl App {
             });
             if running {
                 ui.add_space(4.0);
-                let current = p.current.lock().unwrap().clone();
-                ui.add(egui::Label::new(RichText::new(current).color(pal().weak).small()).truncate());
+                // One line per worker: the file it's on and its size, so a slow big file is visible.
+                let working: Vec<(String, u64)> = p.working.lock().unwrap().iter().flatten().cloned().collect();
+                for (path, size) in working {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format_size(size)).color(pal().weak).small());
+                            ui.add(egui::Label::new(RichText::new(path).color(pal().weak).small()).truncate());
+                        });
+                    });
+                }
                 activity_bar(ui);
             }
             let errors = p.error_count.load(Relaxed);

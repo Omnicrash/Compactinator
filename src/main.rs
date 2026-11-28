@@ -20,6 +20,17 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--weekly") => weekly(),
         Some("--pass") => std::process::exit(pass_folders(&args[1..])),
+        // Read-only: what a file's samples compress to, to check the skip test against reality.
+        Some("--sample") => {
+            for f in &args[1..] {
+                let p = std::path::Path::new(f);
+                let len = std::fs::metadata(p).map_or(0, |m| m.len());
+                match wof::sample_ratio(p, len) {
+                    Ok(r) => println!("{:.1}%\t{f}", r * 100.0),
+                    Err(e) => println!("error {e}\t{f}"),
+                }
+            }
+        }
         Some("--weekly-on") => std::process::exit(report(schedule::install())),
         Some("--weekly-off") => std::process::exit(report(schedule::remove())),
         Some("--preview") => {

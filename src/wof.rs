@@ -116,3 +116,50 @@ fn io_error(e: windows::core::Error) -> std::io::Error {
         std::io::Error::other(e)
     }
 }
+
+/// Above this size a file is test-compressed in samples first: compressing a big file that won't
+/// shrink takes minutes, can't be interrupted, and holds up Stop.
+pub const SAMPLE_ABOVE: u64 = 16 << 20;
+const SAMPLE_SIZE: usize = 1 << 20;
+const SAMPLES: u64 = 8;
+/// Windows' LZX compresses a file in independent 32 KB pieces; the samples are tested the same way,
+/// so they predict what it will save.
+const CHUNK: usize = 32 << 10;
+/// A file whose samples don't get below this fraction of their size is left alone.
+const SAMPLE_WORTH_IT: f64 = 0.95;
+
+/// Compresses eight 1 MB samples spread through the file, in 32 KB pieces, with the Windows
+/// compression API, and tells whether the file looks worth compressing.
+pub fn looks_compressible(path: &Path, len: u64) -> std::io::Result<bool> {
+    Ok(sample_ratio(path, len)? < SAMPLE_WORTH_IT)
+}
+
+/// What fraction of their size the samples compress to (1.0 = no gain).
+pub fn sample_ratio(path: &Path, len: u64) -> std::io::Result<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    use windows::Win32::Storage::Compression::{
+        COMPRESS_ALGORITHM_XPRESS_HUFF, COMPRESSOR_HANDLE, CloseCompressor, Compress, CreateCompressor,
+    };
+    let mut file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE | 0x2).open(path)?;
+    let mut handle = COMPRESSOR_HANDLE::default();
+    unsafe { CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, None, &mut handle) }.map_err(io_error)?;
+    let mut input = vec![0u8; SAMPLE_SIZE];
+    let mut output = vec![0u8; CHUNK * 2];
+    let (mut raw, mut packed) = (0usize, 0usize);
+    let last = len.saturating_sub(SAMPLE_SIZE as u64);
+    for i in 0..SAMPLES {
+        file.seek(SeekFrom::Start(last * i / (SAMPLES - 1)))?;
+        let n = file.read(&mut input)?;
+        for piece in input[..n].chunks(CHUNK) {
+            let mut out_len = 0usize;
+            let r = unsafe {
+                Compress(handle, Some(piece.as_ptr().cast()), piece.len(), Some(output.as_mut_ptr().cast()), output.len(), &mut out_len)
+            };
+            raw += piece.len();
+            // A piece that doesn't shrink is stored as it is.
+            packed += if r.is_ok() { out_len.min(piece.len()) } else { piece.len() };
+        }
+    }
+    let _ = unsafe { CloseCompressor(handle) };
+    Ok(if raw == 0 { 0.0 } else { packed as f64 / raw as f64 })
+}

@@ -48,7 +48,8 @@ pub struct Progress {
     pub saved: AtomicU64,
     pub error_count: AtomicU64,
     pub errors: Mutex<Vec<String>>,
-    pub current: Mutex<String>,
+    /// Per worker, the file it's on and that file's size; `None` while it waits for the next one.
+    pub working: Mutex<Vec<Option<(String, u64)>>>,
     pub cancel: AtomicBool,
     pub done: AtomicBool,
 }
@@ -75,8 +76,9 @@ pub fn run(
     let mut complete = vec![true; targets.len()];
 
     let busy_workers = AtomicUsize::new(threads.max(1));
+    *progress.working.lock().unwrap() = vec![None; threads.max(1)];
     std::thread::scope(|s| {
-        for _ in 0..threads.max(1) {
+        for worker in 0..threads.max(1) {
             let rx = rx.clone();
             let roots = &roots;
             let tally = &tally;
@@ -89,7 +91,9 @@ pub fn run(
                     if progress.cancel.load(Relaxed) {
                         continue;
                     }
+                    progress.working.lock().unwrap()[worker] = Some((job.path.to_string_lossy().into_owned(), job.size));
                     handle(&job, &roots[job.root], &tally[job.root], progress, skip);
+                    progress.working.lock().unwrap()[worker] = None;
                 }
                 busy_workers.fetch_sub(1, Relaxed);
             });
@@ -127,7 +131,6 @@ pub fn run(
 
 /// `tally` adds up, for the root, the on-disk size of its compressed files and what they saved.
 fn handle(job: &Job, root: &str, tally: &(AtomicU64, AtomicU64), progress: &Progress, skip: &Mutex<SkipList>) {
-    *progress.current.lock().unwrap() = job.path.to_string_lossy().into_owned();
     let key = path_key(&job.path);
     if skip.lock().unwrap().contains(root, key, job.size, job.time) {
         return;
@@ -146,6 +149,13 @@ fn handle(job: &Job, root: &str, tally: &(AtomicU64, AtomicU64), progress: &Prog
         }
         Ok(State::OtherProvider) => return,
         Err(e) => return error(progress, &job.path, &e),
+    }
+    if job.size > wof::SAMPLE_ABOVE {
+        match wof::looks_compressible(&job.path, job.size) {
+            Ok(true) => {}
+            Ok(false) => return skip.lock().unwrap().insert(root, key, job.size, job.time),
+            Err(e) => return error(progress, &job.path, &e),
+        }
     }
     match wof::compress(&job.path) {
         Ok(Outcome::Compressed) => {
