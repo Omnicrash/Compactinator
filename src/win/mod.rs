@@ -76,3 +76,26 @@ pub fn is_link(meta: &std::fs::Metadata) -> bool {
 pub fn is_cloud_only(meta: &std::fs::Metadata) -> bool {
     meta.file_attributes() & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS) != 0
 }
+
+/// Replaces the running exe with the release: a running exe can be renamed but not overwritten, so
+/// the old one moves aside and is deleted at the next start. Then the new one starts.
+pub fn install_update(release: &crate::update::Release) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let new = me.with_extension("new.exe");
+    let old = me.with_extension("old.exe");
+    crate::update::download(release, &new)?;
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&me, &old).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&new, &me) {
+        let _ = std::fs::rename(&old, &me);
+        return Err(e.to_string());
+    }
+    std::process::Command::new(&me).spawn().map_err(|e| e.to_string())?;
+    std::process::exit(0);
+}
+
+pub fn clean_up_update() {
+    if let Ok(me) = std::env::current_exe() {
+        let _ = std::fs::remove_file(me.with_extension("old.exe"));
+    }
+}

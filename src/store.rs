@@ -42,6 +42,31 @@ pub struct Config {
     /// Rows ticked in the window, kept for next time.
     #[serde(default)]
     pub picks: Vec<String>,
+    /// Check GitHub for a newer version when the window opens. Unset: yes.
+    #[serde(default)]
+    pub check_updates: Option<bool>,
+    /// File types passes skip by choice, without reading them (lowercase, no dot). Unset: videos.
+    #[serde(default)]
+    pub skipped_types: Option<Vec<String>>,
+}
+
+impl Config {
+    /// The file types to skip: the person's list, or videos when they never changed it.
+    pub fn skipped_types(&self) -> Vec<String> {
+        self.skipped_types.clone().unwrap_or_else(|| crate::pass::VIDEO_EXTENSIONS.iter().map(|e| e.to_string()).collect())
+    }
+}
+
+/// Reads a typed list of file types: separated by spaces or commas, a leading dot or `*.` allowed.
+pub fn parse_types(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let t = t.trim().trim_start_matches('*').trim_start_matches('.').to_lowercase();
+        if !t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

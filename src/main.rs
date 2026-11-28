@@ -8,6 +8,7 @@ mod scope;
 mod store;
 mod survey;
 mod ui;
+mod update;
 #[cfg(windows)]
 mod win;
 

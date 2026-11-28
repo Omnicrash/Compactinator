@@ -21,8 +21,12 @@ const MAX_LISTED_ERRORS: usize = 1000;
 /// A batch ends at this many files or bytes, whichever comes first: it bounds how long Stop waits.
 const BATCH_FILES: usize = 64;
 const BATCH_BYTES: u64 = 256 << 20;
-/// A file has to end up at most this fraction of its size, or it's left as it is.
+/// A file is worth compressing when its samples predict at least 5% savings, or at least 1 GB.
 const WORTH_IT: f64 = 0.95;
+const WORTH_IT_BYTES: f64 = (1u64 << 30) as f64;
+/// applesauce gives up on a file that ends up above this fraction of its size. Looser than
+/// `WORTH_IT`, so a big file the samples approved for its 1 GB isn't dropped halfway.
+const GIVE_UP_ABOVE: f64 = 0.995;
 /// Above this size a file is test-compressed in samples first.
 const SAMPLE_ABOVE: u64 = 16 << 20;
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
@@ -62,6 +66,7 @@ pub fn run(
     if background {
         super::priority::background_thread();
     }
+    let skipped_types = crate::store::Config::load().skipped_types();
     let roots: Vec<String> = targets.iter().map(|t| t.path.to_string_lossy().to_lowercase()).collect();
     let tally: Vec<(AtomicU64, AtomicU64)> = roots.iter().map(|_| Default::default()).collect();
     let mut compressor = applesauce::FileCompressor::new();
@@ -105,7 +110,7 @@ pub fn run(
                     || super::is_cloud_only(&meta)
                     || meta.nlink() > 1
                     || SKIPPED_EXTENSIONS.contains(&ext.as_str())
-                    || crate::pass::VIDEO_EXTENSIONS.contains(&ext.as_str())
+                    || skipped_types.iter().any(|t| *t == ext)
                     || has_database_companion(&path)
                 {
                     continue;
@@ -176,7 +181,7 @@ fn compress_batch(
         }
         if job.size > SAMPLE_ABOVE {
             match sample_ratio(&job.path, job.size) {
-                Ok(r) if r < WORTH_IT => {}
+                Ok(r) if r < WORTH_IT || (1.0 - r) * job.size as f64 >= WORTH_IT_BYTES => {}
                 Ok(_) => {
                     skip.lock().unwrap().insert(root, key, job.size, job.time);
                     continue;
@@ -194,7 +199,7 @@ fn compress_batch(
     }
     let reporter = Reporter { working: progress.working.clone(), ..Default::default() };
     let paths: Vec<&Path> = go.iter().map(|j| j.path.as_path()).collect();
-    compressor.recursive_compress(paths, Kind::Lzfse, WORTH_IT, 5, &reporter, true);
+    compressor.recursive_compress(paths, Kind::Lzfse, GIVE_UP_ABOVE, 5, &reporter, true);
     for (path, message) in reporter.errors.lock().unwrap().drain(..) {
         // A file that didn't shrink enough is reported as an error too: not one for the person.
         if !reporter.not_worth_it.lock().unwrap().contains(&path) {

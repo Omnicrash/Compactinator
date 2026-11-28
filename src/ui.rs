@@ -192,6 +192,12 @@ fn setup_style(ctx: &egui::Context) {
     v.selection.bg_fill = pal().accent;
     v.hyperlink_color = pal().accent;
     v.widgets.inactive.weak_bg_fill = pal().edge;
+    // Text fields: card-colored, with the same quiet border as the cards.
+    v.extreme_bg_color = pal().card;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, pal().edge);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, pal().weak);
+    v.selection.stroke = Stroke::new(1.0, pal().mark);
+    v.text_cursor.stroke = Stroke::new(1.5, pal().mark);
     v.widgets.hovered.weak_bg_fill = pal().track;
     ctx.all_styles_mut(|s| {
         s.visuals = v.clone();
@@ -204,6 +210,19 @@ fn setup_style(ctx: &egui::Context) {
 
 fn bold(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("bold".into()))
+}
+
+/// Where the update check stands.
+#[derive(Default)]
+enum Updates {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+    Available(crate::update::Release),
+    Updating,
+    InstallFailed(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -236,6 +255,9 @@ struct App {
     pass_handled: bool,
     /// When free space was last read, in egui seconds.
     space_read_at: f64,
+    /// The skipped file types as typed in the window.
+    types_text: String,
+    updates: Arc<Mutex<Updates>>,
 }
 
 /// Preview only: the scroll positions still to capture and the slices taken so far.
@@ -262,6 +284,9 @@ impl App {
         let config = Config::load();
         let drives = scope::drives();
         let picks = carry_over(&config.picks, &drives);
+        let types_text = config.skipped_types().join(" ");
+        crate::update::clean_up();
+        let check_at_start = config.check_updates.unwrap_or(true);
         let surveys = drives.iter().map(|d| (d.id.clone(), crate::survey::start(d.root.clone(), d.stats_key()))).collect();
         App {
             drives,
@@ -280,7 +305,102 @@ impl App {
             surveys_running: true,
             pass_handled: false,
             space_read_at: 0.0,
+            types_text,
+            updates: Arc::default(),
         }
+        .checking_updates(check_at_start)
+    }
+
+    /// Starts an update check in the background when asked.
+    fn checking_updates(self, yes: bool) -> Self {
+        if yes {
+            self.check_updates();
+        }
+        self
+    }
+
+    fn check_updates(&self) {
+        let updates = self.updates.clone();
+        *updates.lock().unwrap() = Updates::Checking;
+        std::thread::spawn(move || {
+            let result = crate::update::check();
+            *updates.lock().unwrap() = match result {
+                Ok(Some(r)) => Updates::Available(r),
+                Ok(None) => Updates::UpToDate,
+                Err(_) => Updates::Failed,
+            };
+        });
+    }
+
+    fn install_update(&self) {
+        let updates = self.updates.clone();
+        let mut state = updates.lock().unwrap();
+        let Updates::Available(release) = std::mem::replace(&mut *state, Updates::Updating) else { return };
+        drop(state);
+        std::thread::spawn(move || {
+            // Only returns when it failed: on success the new version starts and this one ends.
+            if let Err(e) = crate::update::install(&release) {
+                *updates.lock().unwrap() = Updates::InstallFailed(e);
+            }
+        });
+    }
+
+    /// The update controls: a checkbox for checking at start, a button to check now, and the result.
+    fn updates_row(&mut self, ui: &mut egui::Ui, running: bool) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let on = self.config.check_updates.unwrap_or(true);
+            if check(ui, if on { Tick::On } else { Tick::Off }, true).clicked() {
+                self.config.check_updates = Some(!on);
+                changed = true;
+            }
+            ui.label(RichText::new("Check for updates at start").color(pal().weak).small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let state = std::mem::take(&mut *self.updates.lock().unwrap());
+                let mut put_back = Some(state);
+                match put_back.as_ref().unwrap() {
+                    Updates::Available(r) => {
+                        let label = format!("Update to {}", r.version);
+                        if segment(ui, &label, true, true).clicked() && !running {
+                            *self.updates.lock().unwrap() = put_back.take().unwrap();
+                            self.install_update();
+                        }
+                    }
+                    Updates::Checking => {
+                        ui.label(RichText::new("Checking for updates\u{2026}").color(pal().weak).small());
+                    }
+                    Updates::Updating => {
+                        ui.label(RichText::new("Updating\u{2026}").color(pal().weak).small());
+                    }
+                    other => {
+                        if segment(ui, "Check for updates", false, true).clicked() {
+                            put_back = None;
+                            self.check_updates();
+                        } else {
+                            let note = match other {
+                                Updates::UpToDate => Some(("Up to date".to_string(), pal().weak)),
+                                Updates::Failed => Some(("Couldn't check for updates".to_string(), pal().warn)),
+                                Updates::InstallFailed(e) => Some((e.clone(), pal().warn)),
+                                _ => None,
+                            };
+                            if let Some((text, color)) = note {
+                                ui.label(RichText::new(text).color(color).small());
+                            }
+                        }
+                    }
+                }
+                if let Some(state) = put_back {
+                    let mut cur = self.updates.lock().unwrap();
+                    if matches!(*cur, Updates::Idle) {
+                        *cur = state;
+                    }
+                }
+            });
+        });
+        if matches!(*self.updates.lock().unwrap(), Updates::Checking | Updates::Updating) {
+            ui.ctx().request_repaint_after(Duration::from_millis(300));
+        }
+        changed
     }
 
     /// Made-up drives and a finished pass, for the design previews.
@@ -327,6 +447,8 @@ impl App {
             surveys_running: false,
             pass_handled: false,
             space_read_at: 0.0,
+            types_text: crate::pass::VIDEO_EXTENSIONS.join(" "),
+            updates: Arc::default(),
         }
     }
 
@@ -634,6 +756,18 @@ impl App {
         if self.scheduled {
             ui.label(RichText::new(if cfg!(windows) { "Runs when the PC is idle" } else { "Runs when the Mac is idle" }).color(pal().schedule).small());
         }
+        ui.add_space(10.0);
+        ui.label(RichText::new("Skipped file types").color(pal().weak).small());
+        let edit = ui.add(egui::TextEdit::singleline(&mut self.types_text).desired_width(f32::INFINITY).font(egui::TextStyle::Small));
+        if edit.lost_focus() {
+            let types = crate::store::parse_types(&self.types_text);
+            self.types_text = types.join(" ");
+            if Some(&types) != self.config.skipped_types.as_ref() && types != self.config.skipped_types() {
+                self.config.skipped_types = Some(types);
+                changed = true;
+            }
+        }
+        ui.add_space(6.0);
         let last = match &self.last_run {
             _ if running => "Compactinating\u{2026}".to_string(),
             Some(r) => format!("Last compactinated {}, {} saved", r.ended, format_size(r.saved)),
@@ -654,6 +788,8 @@ impl App {
             ui.add_space(6.0);
             ui.colored_label(pal().warn, m);
         }
+        ui.add_space(12.0);
+        changed |= self.updates_row(ui, running);
         if changed {
             self.save(task_changed);
         }

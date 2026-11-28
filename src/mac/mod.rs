@@ -90,3 +90,42 @@ pub fn idle_seconds() -> Option<u64> {
     let ns: u64 = line.rsplit('=').next()?.trim().parse().ok()?;
     Some(ns / 1_000_000_000)
 }
+
+/// The app bundle this program runs from: `…/Compactinator.app`.
+fn bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let b = exe.parent()?.parent()?.parent()?.to_path_buf();
+    (b.extension()? == "app").then_some(b)
+}
+
+/// Replaces the app bundle with the release's: unzipped next to it, swapped in, then opened.
+pub fn install_update(release: &crate::update::Release) -> Result<(), String> {
+    let app = bundle().ok_or("Compactinator isn't running from an app bundle.")?;
+    let dir = app.parent().ok_or("No folder around the app.")?.to_path_buf();
+    let zip = dir.join(".Compactinator-update.zip");
+    let unpacked = dir.join(".Compactinator-update");
+    crate::update::download(release, &zip)?;
+    let _ = std::fs::remove_dir_all(&unpacked);
+    let ok = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&unpacked).status().map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&zip);
+    let new_app = unpacked.join("Compactinator.app");
+    if !ok.success() || !new_app.is_dir() {
+        return Err("The update couldn't be unpacked.".into());
+    }
+    let old = dir.join(".Compactinator-old.app");
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(&app, &old).map_err(|e| format!("Couldn't replace the app: {e}"))?;
+    if let Err(e) = std::fs::rename(&new_app, &app) {
+        let _ = std::fs::rename(&old, &app);
+        return Err(e.to_string());
+    }
+    let _ = std::fs::remove_dir_all(&unpacked);
+    std::process::Command::new("/usr/bin/open").arg("-n").arg(&app).spawn().map_err(|e| e.to_string())?;
+    std::process::exit(0);
+}
+
+pub fn clean_up_update() {
+    if let Some(dir) = bundle().and_then(|b| b.parent().map(Path::to_path_buf)) {
+        let _ = std::fs::remove_dir_all(dir.join(".Compactinator-old.app"));
+    }
+}

@@ -37,6 +37,8 @@ const SKIPPED_EXTENSIONS: [&str; 11] = ["vhdx", "vhd", "avhdx", "vmdk", "vdi", "
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 
 struct Job {
+    /// Compressed with the old NTFS compression: taken back to plain and compressed with LZX.
+    ntfs: bool,
     path: PathBuf,
     root: usize,
     size: u64,
@@ -121,18 +123,27 @@ fn handle(job: &Job, root: &str, tally: &(AtomicU64, AtomicU64), progress: &Prog
         tally.0.fetch_add(on_disk, Relaxed);
         tally.1.fetch_add(job.size.saturating_sub(on_disk), Relaxed);
     };
+    let mut recompress = false;
     match wof::state(&job.path) {
-        Ok(State::Plain) => {}
-        Ok(State::Wof(_)) => {
+        Ok(State::Plain) if !job.ntfs => {}
+        Ok(State::Wof(wof::LZX)) => {
             if let Some(on_disk) = wof::size_on_disk(&job.path) {
                 count(on_disk);
             }
             return;
         }
+        // A weaker algorithm (XPRESS) or the old NTFS compression: plain again, then LZX below.
+        Ok(State::Wof(_)) | Ok(State::Plain) => {
+            if let Err(e) = wof::uncompress(&job.path, job.ntfs) {
+                return error(progress, &job.path, &e);
+            }
+            recompress = true;
+        }
         Ok(State::OtherProvider) => return,
         Err(e) => return error(progress, &job.path, &e),
     }
-    if job.size > wof::SAMPLE_ABOVE {
+    // A file that was compressed already is known to shrink: no sample test.
+    if job.size > wof::SAMPLE_ABOVE && !recompress {
         match wof::looks_compressible(&job.path, job.size) {
             Ok(true) => {}
             Ok(false) => return skip.lock().unwrap().insert(root, key, job.size, job.time),
@@ -170,6 +181,7 @@ fn walk(
     ticker: &mut Ticker,
 ) -> bool {
     let is_drive_root = root.parent().is_none();
+    let skipped_types = crate::store::Config::load().skipped_types();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if progress.cancel.load(Relaxed) {
@@ -211,7 +223,7 @@ fn walk(
             progress.checked.fetch_add(1, Relaxed);
             let size = meta.len();
             if size <= MIN_SIZE
-                || attrs & (ATTR_COMPRESSED | ATTR_ENCRYPTED | ATTR_SPARSE | ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0
+                || attrs & (ATTR_ENCRYPTED | ATTR_SPARSE | ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0
             {
                 continue;
             }
@@ -219,11 +231,11 @@ fn walk(
             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             if (on_system_drive && ext == "sys")
                 || SKIPPED_EXTENSIONS.contains(&ext.as_str())
-                || crate::pass::VIDEO_EXTENSIONS.contains(&ext.as_str())
+                || skipped_types.iter().any(|t| *t == ext)
             {
                 continue;
             }
-            let mut job = Job { path, root: root_index, size, time: meta.last_write_time() };
+            let mut job = Job { path, root: root_index, size, time: meta.last_write_time(), ntfs: attrs & ATTR_COMPRESSED != 0 };
             // Waits for a free worker, still saving progress and noticing Stop meanwhile.
             loop {
                 match tx.send_timeout(job, Duration::from_secs(1)) {

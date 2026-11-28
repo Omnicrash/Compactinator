@@ -31,8 +31,8 @@ pub struct Progress {
 }
 
 
-/// Video is compressed already: in tests, 85 videos of 4 to 24 GB saved nothing, and trying took
-/// minutes each. Skipped on every platform without being read.
+/// The file types skipped by default, editable in the window: video is compressed already. In tests,
+/// 85 videos of 4 to 24 GB saved nothing, and trying took minutes each.
 pub const VIDEO_EXTENSIONS: [&str; 13] = ["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "flv", "ts", "m2ts", "mts", "mpg", "mpeg"];
 
 /// A pass's progress as plain data: how a pass running with admin rights on a Mac reports to the

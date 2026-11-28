@@ -121,17 +121,23 @@ fn io_error(e: windows::core::Error) -> std::io::Error {
 /// shrink takes minutes, can't be interrupted, and holds up Stop.
 pub const SAMPLE_ABOVE: u64 = 16 << 20;
 const SAMPLE_SIZE: usize = 1 << 20;
-const SAMPLES: u64 = 8;
+/// One slice per GB, between 8 and 64: a 70 GB archive is read in 64 places.
+fn samples_for(len: u64) -> u64 {
+    (len >> 30).clamp(8, 64)
+}
 /// Windows' LZX compresses a file in independent 32 KB pieces; the samples are tested the same way,
 /// so they predict what it will save.
 const CHUNK: usize = 32 << 10;
-/// A file whose samples don't get below this fraction of their size is left alone.
+/// A file is worth compressing when its samples predict at least 5% savings, or at least 1 GB:
+/// on a 70 GB archive, 2% is still 1.4 GB.
 const SAMPLE_WORTH_IT: f64 = 0.95;
+const WORTH_IT_BYTES: f64 = (1u64 << 30) as f64;
 
-/// Compresses eight 1 MB samples spread through the file, in 32 KB pieces, with the Windows
-/// compression API, and tells whether the file looks worth compressing.
+/// Compresses 1 MB samples spread through the whole file (8 to 64 of them, one per GB), in 32 KB
+/// pieces, with the Windows compression API, and tells whether the file looks worth compressing.
 pub fn looks_compressible(path: &Path, len: u64) -> std::io::Result<bool> {
-    Ok(sample_ratio(path, len)? < SAMPLE_WORTH_IT)
+    let ratio = sample_ratio(path, len)?;
+    Ok(ratio < SAMPLE_WORTH_IT || (1.0 - ratio) * len as f64 >= WORTH_IT_BYTES)
 }
 
 /// What fraction of their size the samples compress to (1.0 = no gain).
@@ -147,8 +153,9 @@ pub fn sample_ratio(path: &Path, len: u64) -> std::io::Result<f64> {
     let mut output = vec![0u8; CHUNK * 2];
     let (mut raw, mut packed) = (0usize, 0usize);
     let last = len.saturating_sub(SAMPLE_SIZE as u64);
-    for i in 0..SAMPLES {
-        file.seek(SeekFrom::Start(last * i / (SAMPLES - 1)))?;
+    let samples = samples_for(len);
+    for i in 0..samples {
+        file.seek(SeekFrom::Start(last * i / (samples - 1)))?;
         let n = file.read(&mut input)?;
         for piece in input[..n].chunks(CHUNK) {
             let mut out_len = 0usize;
@@ -163,3 +170,23 @@ pub fn sample_ratio(path: &Path, len: u64) -> std::io::Result<f64> {
     let _ = unsafe { CloseCompressor(handle) };
     Ok(if raw == 0 { 0.0 } else { packed as f64 / raw as f64 })
 }
+
+/// Takes a file back to plain storage, so it can be compressed again with LZX: removes a weaker
+/// WOF algorithm (XPRESS) or the old NTFS compression. Needs write access, so it fails, harmlessly,
+/// while another program has the file open for writing.
+pub fn uncompress(path: &Path, ntfs: bool) -> std::io::Result<()> {
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{FSCTL_DELETE_EXTERNAL_BACKING, FSCTL_SET_COMPRESSION};
+    let file = std::fs::OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)?;
+    let handle = HANDLE(file.as_raw_handle());
+    let r = if ntfs {
+        let none: u16 = 0;
+        unsafe { DeviceIoControl(handle, FSCTL_SET_COMPRESSION, Some((&none as *const u16).cast()), 2, None, 0, None, None) }
+    } else {
+        unsafe { DeviceIoControl(handle, FSCTL_DELETE_EXTERNAL_BACKING, None, 0, None, 0, None, None) }
+    };
+    r.map_err(io_error)
+}
+
+/// WOF's number for LZX.
+pub const LZX: u32 = 1;
