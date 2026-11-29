@@ -41,9 +41,6 @@ the drive, and only then swapped in. If a pass is interrupted, the next one remo
 copies. A leftover that could be your only version of a file is kept, and the pass lists the
 folder as an error.
 
-On Windows, files are compressed in place by Windows. This hasn't been tested with a crash or a
-power cut. Keep backups of files you can't replace.
-
 ## Updates
 
 With **Check for updates at start** ticked, it looks for a newer release when it opens. Updates
