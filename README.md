@@ -14,7 +14,8 @@ files as usual.
    computer is idle, at the lowest priority, and stops when you use it again.
 
 The downloads aren't signed by Microsoft or Apple, so the first time Windows or macOS may warn
-about them. On a Mac, right-click the app and choose **Open**.
+about them. On a Mac, try to open the app, then go to **System Settings > Privacy & Security** and
+choose **Open Anyway**.
 
 ## What it compresses
 
