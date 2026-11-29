@@ -5,7 +5,6 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-crossbeam-channel = "0.5.17"
 ed25519-dalek = "3.0.0"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -15,6 +14,7 @@ serde_json = "1.0.154"
 embed-manifest = "1.5.1"
 
 [target.'cfg(windows)'.dependencies]
+crossbeam-channel = "0.5.17"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_Shell", "Win32_System_Com", "Win32_Security", "Win32_System_SystemInformation", "Win32_System_Ioctl", "Win32_System_IO", "Win32_UI_WindowsAndMessaging", "Win32_Storage_Compression"] }
 
 # GPL-3.0: only in the Mac build, which as a whole is then GPL-3.0 (see README).

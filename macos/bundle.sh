@@ -21,7 +21,7 @@ fi
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp "$BIN" "$OUT/Contents/MacOS/compactinator"
-# applesauce is GPL-3.0, so the app as a whole is, and has to come with the license text.
+# applesauce-core is GPL-3.0, so the app as a whole is, and has to come with the license text.
 cp macos/GPL-3.0.txt LICENSE "$OUT/Contents/Resources/"
 sed "s/@VERSION@/$VERSION/g" macos/Info.plist > "$OUT/Contents/Info.plist"
 # Not signed with a developer ID: an ad-hoc signature, so macOS runs it after "Open" the first time.

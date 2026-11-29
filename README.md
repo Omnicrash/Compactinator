@@ -26,8 +26,23 @@ about them. On a Mac, right-click the app and choose **Open**.
 It always skips files that some program has open, links, cloud files that aren't downloaded,
 disk images, virtual machine disks, drivers on the Windows drive, and the file types in
 **Skipped file types** (videos, unless you change it). Big files are test-compressed in samples
-first and left alone when they'd save less than 5% and less than 1 GB. Files that are already
-compressed with a weaker method are compressed again with the stronger one.
+first and left alone when they'd save less than 5% and less than 1 GB. On Windows, files that are
+already compressed with a weaker method are compressed again with the stronger one.
+
+On a Mac it also skips locked files, files with access control lists, special flags or
+special permissions (setuid, setgid, sticky), files with more than one name (hard links) or a resource
+fork, databases in use, and files of 4 GB or more. A drive where it can't make a private folder
+for its copies, or swap two files in one step, is skipped with an error.
+
+## If the computer crashes
+
+On a Mac, each file is compressed into a copy. The copy is compared with the original, written to
+the drive, and only then swapped in. If a pass is interrupted, the next one removes leftover
+copies. A leftover that could be your only version of a file is kept, and the pass lists the
+folder as an error. This is tested by stopping the app partway, not by cutting the power.
+
+On Windows, files are compressed in place by Windows. This hasn't been tested with a crash or a
+power cut either. Keep backups of files you can't replace.
 
 ## Updates
 
@@ -43,8 +58,9 @@ on a Mac. Compressed files stay compressed: `compact /u /s /exe` decompresses th
 
 ## License
 
-MIT. The Mac download includes [applesauce](https://github.com/Dr-Emann/applesauce), which is
-GPL-3.0, so the Mac download as a whole is GPL-3.0; its source is this repository.
+MIT. The Mac app also uses
+[applesauce-core](https://github.com/Dr-Emann/applesauce), which is GPL-3.0-or-later, so the Mac
+download as a whole is GPL-3.0. Its source is this repository.
 
 ## Build
 

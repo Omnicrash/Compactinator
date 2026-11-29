@@ -28,6 +28,7 @@ jobs:
       - name: Tests as admin
         if: '!cancelled()'
         run: |
+          set -o pipefail
           sudo env TMPDIR=/private/var/tmp "$TESTS" --nocapture 2>&1 | tee admin.log
           if grep -q "SKIPPED: not admin" admin.log; then echo "not admin after all"; exit 1; fi
       - name: The kill test, 100 times
