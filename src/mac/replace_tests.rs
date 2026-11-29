@@ -1007,3 +1007,98 @@ fn admin_session() {
     println!("ADMIN: failed {failed}");
     assert!(failed == 0 && scratch.entries().unwrap().is_empty());
 }
+
+/// Run by the tests below, as a program of its own: a real pass over `files`, with its copies in a
+/// temp folder of its own (`TMPDIR`).
+#[test]
+#[ignore]
+fn pass_child() {
+    let Some(root) = std::env::var_os("COMPACTINATOR_PASS_TEST").map(PathBuf::from) else { return };
+    let mode = std::env::var("COMPACTINATOR_PASS_MODE").unwrap();
+    let target = crate::pass::Target { path: root.join("files"), on_system_drive: false };
+    let progress = crate::pass::Progress::default();
+    let skip = Mutex::new(crate::store::SkipList::load());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let started = Instant::now();
+            while progress.in_flight.load(Relaxed) == 0 {
+                assert!(started.elapsed() < Duration::from_secs(60), "nothing started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            match mode.as_str() {
+                "stop" => progress.pause.store(true, Relaxed),
+                "take-back" => {
+                    progress.pause.store(true, Relaxed);
+                    std::thread::sleep(Duration::from_millis(50));
+                    assert!(!progress.cancel.load(Relaxed), "already stopped");
+                    progress.pause.store(false, Relaxed);
+                }
+                // The way macOS does it when shutting down.
+                "terminate" => unsafe {
+                    libc::kill(libc::getpid(), libc::SIGTERM);
+                },
+                _ => {}
+            }
+        });
+        crate::mac::pass::run(&[target], 2, false, &progress, &skip, &mut || {});
+    });
+    let (done, stopped) = (progress.compressed.load(Relaxed), progress.cancel.load(Relaxed));
+    let errors = progress.errors.lock().unwrap().clone();
+    let busy = (progress.in_flight.load(Relaxed), progress.working.lock().unwrap().len());
+    std::fs::write(root.join("result"), format!("{done} {stopped} {errors:?} {busy:?}")).unwrap();
+}
+
+/// Runs a pass over eight big files and returns how many it compressed and what it reported. Every
+/// file has to be whole afterwards, with nothing left behind.
+fn run_pass(s: &Sandbox, mode: &str) -> (usize, String) {
+    let tmp = s.root.join("tmp");
+    let _ = std::fs::create_dir(&tmp);
+    let contents = text("pass").repeat(50);
+    let files: Vec<PathBuf> = (0..8).map(|i| s.path(&format!("big{i}"))).collect();
+    for f in files.iter().filter(|f| !f.exists()) {
+        std::fs::write(f, &contents).unwrap();
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "mac::replace::tests::pass_child"])
+        .env("COMPACTINATOR_PASS_TEST", &s.root)
+        .env("COMPACTINATOR_PASS_MODE", mode)
+        .env("TMPDIR", &tmp)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    // Ended by itself, after finishing up: not killed by the signal.
+    assert!(status.success(), "{mode}: {status:?}");
+    for f in &files {
+        assert!(std::fs::read_to_string(f).unwrap() == contents, "{mode}: {f:?}");
+    }
+    let left: Vec<_> = std::fs::read_dir(tmp.join("copies")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(left.is_empty(), "{mode}: {left:?}");
+    let result = std::fs::read_to_string(s.root.join("result")).unwrap();
+    println!("PASS {mode}: {result}");
+    (files.iter().filter(|f| compressed(f)).count(), result)
+}
+
+#[test]
+fn stopping_a_pass() {
+    if unsafe { libc::geteuid() } == 0 {
+        // As admin, a pass uses the app's own folders.
+        eprintln!("SKIPPED: admin");
+        return;
+    }
+    // Stop: the files in work are finished, no new ones start, and the next pass does the rest.
+    let s = Sandbox::new("pass-stop");
+    let (n, result) = run_pass(&s, "stop");
+    assert!((1..=2).contains(&n) && result == format!("{n} true [] (0, 0)"), "{n}: {result}");
+    let (all, result) = run_pass(&s, "finish");
+    assert!(all == 8 && result == format!("{} false [] (0, 0)", 8 - n), "{all}: {result}");
+
+    // Stop, taken back while files are still in work: the pass carries on to the end.
+    let s = Sandbox::new("pass-take-back");
+    let (all, result) = run_pass(&s, "take-back");
+    assert!(all == 8 && result == "8 false [] (0, 0)", "{all}: {result}");
+
+    // Told to end: stops halfway through the files in work, which stay as they were.
+    let s = Sandbox::new("pass-terminate");
+    let (n, result) = run_pass(&s, "terminate");
+    assert!(n < 8 && result == format!("{n} true [] (0, 0)"), "{n}: {result}");
+}
