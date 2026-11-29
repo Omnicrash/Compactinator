@@ -10,15 +10,16 @@
 //! - The swap exchanges the two files in one step, so the original still exists afterwards. If it
 //!   changed or came into use in the meantime, it goes back.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, OsString, c_char, c_int, c_void};
 use std::fs::File;
 use std::io::{self, BufWriter};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use applesauce_core::compressor::Kind;
 use applesauce_core::{BLOCK_SIZE, decmpfs, writer::Writer};
@@ -94,8 +95,14 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     BeforeCheck,
+    /// Nothing was found using the original; before the last look at it.
+    BeforeLastLook,
     BeforeSwap,
     AfterSwap,
+    /// After the swap, once nothing was found using the original.
+    AfterUseCheck,
+    /// Right before the original goes back.
+    BeforePutBack,
 }
 
 fn check(rc: c_int) -> io::Result<c_int> {
@@ -338,6 +345,9 @@ const NEW: &str = "new-";
 /// A copy, with its own inode in its name (`tmp-<inode>-<number>`). After the swap the original is
 /// under this name, with another inode: that's how `clear` tells them apart.
 const TEMP: &str = "tmp-";
+/// Next to a copy while it's in work: the path of the file it's for, so that after a kill it's
+/// known where what's left belongs.
+const NOTE: &str = ".path";
 /// A file both sides changed at once, so neither is thrown away. Never cleaned up.
 const KEPT: &str = "kept-";
 
@@ -374,29 +384,97 @@ impl Scratch {
         self.volume
     }
 
-    /// Removes copies a killed pass left behind. A pass killed right after a swap leaves a file
-    /// that isn't a copy: that may be the newest version, so it's put aside. Returns how many were.
-    /// Only while holding the pass lock.
-    pub fn clear(&self) -> io::Result<usize> {
-        let mut put_aside = 0;
-        for name in self.entries()? {
+    /// Removes what a killed pass left behind: copies, and originals whose compressed copy is in
+    /// place. Anything else may be the newest version of a file, so it's put aside. Returns a
+    /// message for each of those. Only while holding the pass lock.
+    pub fn clear(&self) -> io::Result<Vec<String>> {
+        let mut messages = Vec::new();
+        let names = self.entries()?;
+        for name in names.iter().filter(|n| !n.to_bytes().ends_with(NOTE.as_bytes())) {
             let text = name.to_string_lossy();
-            let ours = if let Some(rest) = text.strip_prefix(TEMP) {
-                let inode = rest.split('-').next().and_then(|n| n.parse().ok());
-                inode == Some(id_at(&self.dir, &name)?.1)
-            } else if text.starts_with(NEW) {
-                true
-            } else {
+            if text.starts_with(NEW) {
+                self.remove(name)?;
                 continue;
-            };
-            if ours {
-                check(unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) })?;
-            } else {
-                self.put_aside(&name)?;
-                put_aside += 1;
+            }
+            let Some(rest) = text.strip_prefix(TEMP) else { continue };
+            let inode: Option<u64> = rest.split('-').next().and_then(|n| n.parse().ok());
+            if inode == Some(id_at(&self.dir, name)?.1) {
+                self.remove(name)?;
+                continue;
+            }
+            let path = self.read_note(name);
+            match path.as_deref().zip(inode).map_or(Ok(Leftover::Unknown), |(p, i)| self.leftover(name, p, i)) {
+                Ok(Leftover::Duplicate) => self.remove(name)?,
+                // Looked at again by the next pass.
+                Ok(Leftover::InUse) => {}
+                Ok(Leftover::Unknown) | Err(_) => {
+                    let kept = self.put_aside(name)?;
+                    let file = path.map_or("a file".into(), |p| p.display().to_string());
+                    messages.push(format!("{file}: another version from an interrupted pass was kept as {kept}"));
+                }
             }
         }
-        Ok(put_aside)
+        // Notes whose file is gone.
+        let left = self.entries()?;
+        for note in left.iter().filter(|n| n.to_bytes().ends_with(NOTE.as_bytes())) {
+            let of = &note.to_bytes()[..note.to_bytes().len() - NOTE.len()];
+            if !left.iter().any(|n| n.to_bytes() == of) {
+                check(unsafe { libc::unlinkat(self.dir.as_raw_fd(), note.as_ptr(), 0) })?;
+            }
+        }
+        Ok(messages)
+    }
+
+    /// What a swapped-out file is: a duplicate only when its own compressed copy, the one with
+    /// `inode`, is in its place with the same contents.
+    fn leftover(&self, name: &CStr, path: &Path, inode: u64) -> io::Result<Leftover> {
+        let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+            return Ok(Leftover::Unknown);
+        };
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let left = open_at(self.dir.as_raw_fd(), name, flags, 0)?;
+        // First, for the same reason as after a swap.
+        if in_use(&left)? {
+            return Ok(Leftover::InUse);
+        }
+        let dir = open_dir(parent)?;
+        let placed = open_at(dir.as_raw_fd(), &cstring(file_name.as_bytes())?, flags, 0)?;
+        let (a, b) = (stat(&left)?, stat(&placed)?);
+        let same = id(&b) == (self.volume, inode)
+            && b.st_flags & UF_COMPRESSED != 0
+            && a.st_mode & libc::S_IFMT == libc::S_IFREG
+            && Snapshot::of(&left)? == Snapshot::of(&placed)?
+            && same_contents(&left, &placed, a.st_size as u64, &|| false)? == Some(true);
+        Ok(if same { Leftover::Duplicate } else { Leftover::Unknown })
+    }
+
+    fn note_of(name: &CStr) -> io::Result<CString> {
+        cstring(&[name.to_bytes(), NOTE.as_bytes()].concat())
+    }
+
+    /// On the disk before the swap, so it's there after a crash as well.
+    fn write_note(&self, name: &CStr, path: &Path) -> io::Result<()> {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+        let note = open_at(self.dir.as_raw_fd(), &Self::note_of(name)?, flags, 0o600)?;
+        note.write_all_at(path.as_os_str().as_bytes(), 0)?;
+        check(unsafe { libc::fsync(note.as_raw_fd()) }).map(|_| ())
+    }
+
+    fn read_note(&self, name: &CStr) -> Option<PathBuf> {
+        use std::io::Read;
+        let note = open_at(self.dir.as_raw_fd(), &Self::note_of(name).ok()?, libc::O_RDONLY | libc::O_NOFOLLOW, 0);
+        let mut path = Vec::new();
+        note.ok()?.read_to_end(&mut path).ok()?;
+        (!path.is_empty()).then(|| OsString::from_vec(path).into())
+    }
+
+    /// Removes a file and its note, if it has one.
+    fn remove(&self, name: &CStr) -> io::Result<()> {
+        check(unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) })?;
+        if let Ok(note) = Self::note_of(name) {
+            unsafe { libc::unlinkat(self.dir.as_raw_fd(), note.as_ptr(), 0) };
+        }
+        Ok(())
     }
 
     /// Renames it to something `clear` never touches, without replacing anything.
@@ -407,7 +485,12 @@ impl Scratch {
             let kept = if n == 0 { base.clone() } else { format!("{base}-{n}") };
             let to = cstring(kept.as_bytes())?;
             match check(unsafe { renameatx_np(dir, name.as_ptr(), dir, to.as_ptr(), RENAME_EXCL) }) {
-                Ok(_) => return Ok(kept),
+                Ok(_) => {
+                    if let (Ok(from), Ok(to)) = (Self::note_of(name), Self::note_of(&to)) {
+                        unsafe { renameatx_np(dir, from.as_ptr(), dir, to.as_ptr(), RENAME_EXCL) };
+                    }
+                    return Ok(kept);
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
@@ -482,9 +565,15 @@ impl Temp<'_> {
 impl Drop for Temp<'_> {
     fn drop(&mut self) {
         if !self.keep {
-            unsafe { libc::unlinkat(self.scratch.dir.as_raw_fd(), self.name.as_ptr(), 0) };
+            let _ = self.scratch.remove(&self.name);
         }
     }
+}
+
+enum Leftover {
+    Duplicate,
+    InUse,
+    Unknown,
 }
 
 /// Compresses the file at `path`. `worth_it` gets the open file and its size and decides whether
@@ -568,18 +657,32 @@ pub fn compress(
     )?;
     let after = Snapshot::of(&temp.file)?;
     if after != before {
+        // A save between the first looks at the file isn't the copy's fault.
+        if !same_file(&file, &first)? {
+            return Ok(Outcome::Skipped(Why::Changed));
+        }
         return Err(io::Error::other(format!("the copy didn't keep everything ({})", difference(&before, &after))));
     }
+    scratch.write_note(&temp.name, path)?;
     // Asks the drive itself to write everything out; a plain fsync on a Mac doesn't.
     check(unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })?;
 
     // The name has to still stand for the very file that was copied, untouched and unused.
     hook(Step::BeforeCheck);
-    if !same_file(&file, &first)? || id_at(&dir, &name).ok() != Some(id(&first)) {
+    // Looked at again after the in-use check: that takes long enough for a save to slip in, and
+    // after the swap, programs would get the older version until it's put back.
+    let in_place = || -> io::Result<bool> {
+        Ok(same_file(&file, &first)? && id_at(&dir, &name).ok() == Some(id(&first)))
+    };
+    if !in_place()? {
         return Ok(Outcome::Skipped(Why::Changed));
     }
     if in_use(&file)? {
         return Ok(Outcome::Skipped(Why::InUse));
+    }
+    hook(Step::BeforeLastLook);
+    if !in_place()? {
+        return Ok(Outcome::Skipped(Why::Changed));
     }
     hook(Step::BeforeSwap);
     match swap_in(scratch, &temp.name, &dir, &name) {
@@ -590,7 +693,7 @@ pub fn compress(
 
     // The original is safe in the scratch folder now. It's only thrown away when it really is the
     // file that was copied, unchanged, with no program holding on to it.
-    let why = match still_original(&file, &first, &before, scratch, &temp.name) {
+    let why = match still_original(&file, &first, &before, scratch, &temp.name, hook) {
         Ok(None) => {
             // Set by the swap, so it can only go back now. No other date is touched here: the file
             // may have been saved again already.
@@ -602,7 +705,7 @@ pub fn compress(
         Ok(Some(why)) => Ok(Outcome::Skipped(why)),
         Err(e) => Err(e),
     };
-    put_back(&mut temp, &copy, &before, &dir, &name, path)?;
+    put_back(&mut temp, &copy, &before, &dir, &name, path, hook)?;
     why
 }
 
@@ -612,16 +715,34 @@ fn still_original(
     before: &Snapshot,
     scratch: &Scratch,
     name: &CStr,
+    hook: &dyn Fn(Step),
 ) -> io::Result<Option<Why>> {
-    if id_at(&scratch.dir, name)? != id(first) || stat(file)?.st_nlink != 1 || Snapshot::of(file)? != *before {
+    let changed = || -> io::Result<bool> {
+        Ok(id_at(&scratch.dir, name)? != id(first)
+            || stat(file)?.st_nlink != 1
+            || Snapshot::of(file)? != *before)
+    };
+    // WARN: changes, then use, then changes again. The first look is quick, so a save that just
+    // beat the swap goes back at once, instead of programs getting the older version meanwhile.
+    // The last one has to come after the in-use check: nobody can open the original here any more,
+    // so once nothing has it open, it can't change again. Without it, a program that had it open
+    // could write to it and close it during the check.
+    if changed()? {
         return Ok(Some(Why::Changed));
     }
-    Ok(in_use(file)?.then_some(Why::InUse))
+    if in_use(file)? {
+        return Ok(Some(Why::InUse));
+    }
+    hook(Step::AfterUseCheck);
+    Ok(changed()?.then_some(Why::Changed))
 }
 
+/// How long to wait for programs that opened the copy while it was in place.
+const WAIT_FOR_COPY: Duration = Duration::from_secs(5);
+
 /// Undoes the swap. Other programs can save at any moment, so after each exchange it looks at what
-/// came out: the newest version ends up in the folder, and only our own untouched copy or an older
-/// version is thrown away.
+/// came out. What programs last saved under the file's name ends up there, and only our own
+/// untouched copy, with no program holding on to it, is thrown away. Anything else is kept.
 fn put_back(
     temp: &mut Temp,
     copy: &libc::stat,
@@ -629,6 +750,7 @@ fn put_back(
     dir: &File,
     name: &CStr,
     path: &Path,
+    hook: &dyn Fn(Step),
 ) -> io::Result<()> {
     let ours = id(copy);
     let untouched = |t: &Temp| -> io::Result<bool> {
@@ -636,25 +758,40 @@ fn put_back(
         Ok(s.size == before.size && s.modified == before.modified)
     };
     let scratch = temp.scratch;
-    match id_at(dir, name) {
-        Ok(now) if now == ours => {}
-        // Saved again or deleted after the swap: that's the newest, but what's here may have been
-        // changed as well.
-        Ok(_) | Err(_) => return Err(temp.keep(path)),
-    }
-    if !untouched(temp)? {
+    // Replaced, deleted or written to since the swap: that's the newest, and it stays.
+    if id_at(dir, name).ok() != Some(ours) || !untouched(temp).unwrap_or(false) {
         return Err(temp.keep(path));
     }
+    hook(Step::BeforePutBack);
     if let Err(e) = swap_in(scratch, &temp.name, dir, name) {
         let kept = temp.keep(path);
         return Err(io::Error::other(format!("{kept} ({e})")));
     }
-    if id_at(&scratch.dir, &temp.name)? == ours {
-        return if untouched(temp)? { Ok(()) } else { Err(temp.keep(path)) };
+    // From here on, an error must never throw away what came out.
+    if id_at(&scratch.dir, &temp.name).ok() == Some(ours) && untouched(temp).unwrap_or(false) {
+        // As after a swap: the use first, then the last look.
+        let started = Instant::now();
+        let mut used = true;
+        while used && started.elapsed() < WAIT_FOR_COPY {
+            used = in_use(&temp.file).unwrap_or(true);
+            if !untouched(temp).unwrap_or(false) {
+                break;
+            }
+            if used {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if untouched(temp).unwrap_or(false) {
+            // Still open after all that: its program may write to it yet, so it's kept.
+            return if used { Err(temp.keep(path)) } else { Ok(()) };
+        }
     }
-    // Someone saved a new file in that instant, and the exchange took it out: it goes back in.
-    // Whatever comes out this time is kept.
-    let _ = swap(&scratch.dir, &temp.name, dir, name);
+    // A program saved a new file, or wrote to our copy, right as the original went back: what it
+    // saved goes back in place, and what comes out this time is kept.
+    if let Err(e) = swap_in(scratch, &temp.name, dir, name) {
+        let kept = temp.keep(path);
+        return Err(io::Error::other(format!("{kept} ({e})")));
+    }
     Err(temp.keep(path))
 }
 

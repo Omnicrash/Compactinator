@@ -13,7 +13,7 @@ jobs:
       matrix:
         os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -31,9 +31,13 @@ jobs:
           set -o pipefail
           sudo env TMPDIR=/private/var/tmp "$TESTS" --nocapture 2>&1 | tee admin.log
           if grep -q "SKIPPED: not admin" admin.log; then echo "not admin after all"; exit 1; fi
-      - name: The kill test, 100 times
+      - name: The kill tests, 50 times
         if: '!cancelled()'
-        run: for i in $(seq 100); do "$TESTS" --exact mac::replace::tests::a_kill_after_the_swap_loses_nothing > kill.log 2>&1 || { echo "run $i"; cat kill.log; exit 1; }; done; echo "100 passed"
+        run: for i in $(seq 50); do "$TESTS" a_kill_ > kill.log 2>&1 || { echo "run $i"; cat kill.log; exit 1; }; done; grep '^test result' kill.log; echo "50 passed"
+      # All at once: some races only show when the Mac is busy.
+      - name: Everything, 10 times
+        if: '!cancelled()'
+        run: for i in $(seq 10); do "$TESTS" > all.log 2>&1 || { echo "run $i"; cat all.log; exit 1; }; done; grep '^test result' all.log; echo "10 passed"
       - name: Speed
         if: '!cancelled()'
         run: '"$TESTS" --ignored --exact --nocapture mac::replace::tests::speed'

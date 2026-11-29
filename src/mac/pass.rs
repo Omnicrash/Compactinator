@@ -6,7 +6,7 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::replace::{self, Outcome, Scratch};
@@ -60,6 +60,7 @@ pub fn run(
         super::priority::background_thread();
     }
     never_download();
+    unsafe { libc::signal(libc::SIGTERM, terminate as *const () as libc::sighandler_t) };
     let skipped_types = crate::store::Config::load().skipped_types();
     let roots: Vec<String> = targets.iter().map(|t| t.path.to_string_lossy().to_lowercase()).collect();
     let tally: Vec<(AtomicU64, AtomicU64)> = roots.iter().map(|_| Default::default()).collect();
@@ -84,7 +85,7 @@ pub fn run(
             if progress.pause.load(Relaxed) {
                 progress.cancel.store(true, Relaxed);
             }
-            if progress.cancel.load(Relaxed) {
+            if cancelled(progress) {
                 complete[i] = false;
                 break 'roots;
             }
@@ -141,7 +142,7 @@ pub fn run(
                     if progress.pause.load(Relaxed) {
                         progress.cancel.store(true, Relaxed);
                     }
-                    if progress.cancel.load(Relaxed) {
+                    if cancelled(progress) {
                         complete[i] = false;
                         break 'roots;
                     }
@@ -150,7 +151,7 @@ pub fn run(
         }
         compress_batch(&workers, &scratch, &mut batch, &roots, &tally, progress, skip);
         batch_bytes = 0;
-        if progress.cancel.load(Relaxed) {
+        if cancelled(progress) {
             complete[i] = false;
             break;
         }
@@ -159,7 +160,7 @@ pub fn run(
     let mut skip = skip.lock().unwrap();
     let mut stats = crate::store::load_stats();
     for (i, root) in roots.iter().enumerate() {
-        if complete[i] && !progress.cancel.load(Relaxed) {
+        if complete[i] && !cancelled(progress) {
             skip.finish_root(root);
             stats.insert(root.clone(), RootStats { on_disk: tally[i].0.load(Relaxed), saved: tally[i].1.load(Relaxed) });
         }
@@ -175,6 +176,20 @@ fn has_database_companion(path: &Path) -> bool {
     })
 }
 
+/// macOS asked this program to end, as it does when shutting down.
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn terminate(_: i32) {
+    TERMINATED.store(true, Relaxed);
+}
+
+fn cancelled(progress: &Progress) -> bool {
+    if TERMINATED.load(Relaxed) {
+        progress.cancel.store(true, Relaxed);
+    }
+    progress.cancel.load(Relaxed)
+}
+
 struct Workers {
     threads: usize,
     background: bool,
@@ -182,7 +197,7 @@ struct Workers {
 
 /// Opening a cloud file that isn't on this Mac fails instead of downloading it, for this whole
 /// process: a file can be taken off the Mac between the check and the opening.
-fn never_download() {
+pub(super) fn never_download() {
     const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3;
     const IOPOL_SCOPE_PROCESS: i32 = 0;
     const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: i32 = 1;
@@ -219,9 +234,8 @@ fn open_scratch(target: &Path, progress: &Progress) -> std::io::Result<Scratch> 
     if scratch.volume() != volume as i64 {
         return Err(std::io::Error::other("no place for temporary copies on this volume"));
     }
-    let put_aside = scratch.clear()?;
-    if put_aside > 0 {
-        error(progress, &parent.join(name), &format!("{put_aside} files from an interrupted pass were kept here"));
+    for message in scratch.clear()? {
+        error(progress, &parent.join(name), &message);
     }
     scratch.can_swap()?;
     Ok(scratch)
@@ -236,7 +250,7 @@ fn compress_batch(
     progress: &Progress,
     skip: &Mutex<SkipList>,
 ) {
-    if batch.is_empty() || progress.cancel.load(Relaxed) {
+    if batch.is_empty() || cancelled(progress) {
         batch.clear();
         return;
     }
@@ -260,7 +274,7 @@ fn compress_batch(
                     while progress.hold() {
                         std::thread::sleep(Duration::from_millis(100));
                     }
-                    if progress.cancel.load(Relaxed) {
+                    if cancelled(progress) {
                         return;
                     }
                     let Some(job) = jobs.get(next.fetch_add(1, Relaxed)) else { return };
@@ -289,7 +303,7 @@ fn compress_one(
         Ok(r < WORTH_IT || (1.0 - r) * size as f64 >= WORTH_IT_BYTES)
     };
     // A scheduled pass stops halfway through a file when the Mac is used again.
-    let stop = || progress.cancel.load(Relaxed);
+    let stop = || cancelled(progress);
     match replace::compress(&job.path, scratch, &worth_it, &stop, &|_| {}) {
         Ok(Outcome::Compressed { on_disk }) => {
             let saved = job.size.saturating_sub(on_disk);

@@ -4,7 +4,6 @@
 use super::*;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 struct Sandbox {
@@ -258,7 +257,7 @@ fn a_folder_swapped_for_a_link_leads_nowhere() {
 
 #[test]
 fn a_newer_save_always_wins() {
-    for step in [Step::BeforeCheck, Step::BeforeSwap, Step::AfterSwap] {
+    for step in [Step::BeforeCheck, Step::BeforeLastLook, Step::BeforeSwap, Step::AfterSwap, Step::AfterUseCheck] {
         // Saved the way most apps do: a new file moved over the old one.
         let s = Sandbox::new(&format!("save-{step:?}"));
         let p = s.file("f");
@@ -322,12 +321,139 @@ fn a_write_to_the_swapped_out_original_is_put_back() {
     let r = s.compress_with(&p, &|at| match at {
         Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
         Step::AfterSwap => handle.borrow().as_ref().unwrap().write_all_at(b"CHANGED!", 0).unwrap(),
-        Step::BeforeCheck => {}
+        _ => {}
     });
     assert_eq!(r.unwrap(), Outcome::Skipped(Why::Changed));
     assert_eq!(std::fs::metadata(&p).unwrap().ino(), inode);
     assert!(std::fs::read_to_string(&p).unwrap().starts_with("CHANGED!"));
     assert!(s.left_behind().is_empty());
+}
+
+/// A save during the first in-use check never gets as far as a swap: after one, programs would see
+/// the older version for a moment.
+#[test]
+fn a_save_before_the_last_look_prevents_the_swap() {
+    let s = Sandbox::new("last-look");
+    let p = s.file("f");
+    let r = s.compress_with(&p, &|at| match at {
+        Step::BeforeLastLook => std::fs::write(&p, text("newer")).unwrap(),
+        Step::BeforeSwap | Step::AfterSwap => panic!("got to {at:?}"),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), Outcome::Skipped(Why::Changed));
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), text("newer"));
+}
+
+/// The save beat the swap: it goes back before the slow in-use check, not after it.
+#[test]
+fn a_save_right_before_the_swap_goes_back_at_once() {
+    let s = Sandbox::new("at-once");
+    let p = s.file("f");
+    let r = s.compress_with(&p, &|at| match at {
+        Step::BeforeSwap => std::fs::write(&p, text("newer")).unwrap(),
+        Step::AfterUseCheck => panic!("only noticed after the in-use check"),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), Outcome::Skipped(Why::Changed));
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), text("newer"));
+    assert!(s.left_behind().is_empty());
+}
+
+/// The original has to go back, and right then a program saves under its name. What it saved has to
+/// end up in place, and the other version has to be kept.
+#[test]
+fn a_save_while_the_original_goes_back_stays_in_place() {
+    for how in ["write", "replace", "late"] {
+        let s = Sandbox::new(&format!("put-back-{how}"));
+        let p = s.file("f");
+        let handle = std::cell::RefCell::new(None);
+        let child = std::cell::RefCell::new(None);
+        let r = s.compress_with(&p, &|at| match at {
+            Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
+            Step::AfterSwap => handle.borrow_mut().take().unwrap().write_all_at(b"HANDLE!!", 0).unwrap(),
+            Step::BeforePutBack => match how {
+                "write" => std::fs::write(&p, text("newer")).unwrap(),
+                "replace" => {
+                    std::fs::write(s.path("new"), text("newer")).unwrap();
+                    std::fs::rename(s.path("new"), &p).unwrap();
+                }
+                // Another program opens it now and only writes later.
+                _ => {
+                    let file = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+                    let script = "sleep 0.5; echo late";
+                    *child.borrow_mut() = Some(Command::new("/bin/sh").args(["-c", script]).stdout(file).spawn().unwrap());
+                }
+            },
+            _ => {}
+        });
+        if let Some(mut c) = child.take() {
+            c.wait().unwrap();
+        }
+        assert!(r.is_err(), "{how}: {r:?}");
+        let expected = if how == "late" { text("original") + "late\n" } else { text("newer") };
+        assert!(std::fs::read_to_string(&p).unwrap() == expected, "{how}: {r:?}");
+        let left = s.left_behind();
+        let kept: Vec<&String> = left.iter().filter(|n| !n.ends_with(NOTE)).collect();
+        assert!(kept.len() == 1 && kept[0].starts_with(KEPT), "{how}: {left:?}");
+        let kept = std::fs::read_to_string(s.root.join("scratch").join(kept[0])).unwrap();
+        assert!(kept.starts_with("HANDLE!!"), "{how}");
+    }
+}
+
+/// A program only reads the copy while it's in place: once it's done, nothing is left behind.
+#[test]
+fn a_reader_while_the_original_goes_back_leaves_nothing() {
+    let s = Sandbox::new("put-back-reader");
+    let p = s.file("f");
+    let handle = std::cell::RefCell::new(None);
+    let child = std::cell::RefCell::new(None);
+    let r = s.compress_with(&p, &|at| match at {
+        Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
+        Step::AfterSwap => handle.borrow_mut().take().unwrap().write_all_at(b"HANDLE!!", 0).unwrap(),
+        Step::BeforePutBack => {
+            *child.borrow_mut() =
+                Some(Command::new("/bin/sleep").arg("0.5").stdin(File::open(&p).unwrap()).spawn().unwrap())
+        }
+        _ => {}
+    });
+    child.borrow_mut().as_mut().unwrap().wait().unwrap();
+    assert_eq!(r.unwrap(), Outcome::Skipped(Why::Changed));
+    assert!(std::fs::read_to_string(&p).unwrap().starts_with("HANDLE!!"));
+    assert!(s.left_behind().is_empty(), "{:?}", s.left_behind());
+}
+
+/// A program has the original open when the in-use check looks, or writes and closes it right
+/// after: both have to end with its write in place.
+#[test]
+fn a_write_between_the_last_two_checks_is_put_back() {
+    let s = Sandbox::new("last-write");
+    let p = s.file("f");
+    let handle = std::cell::RefCell::new(None);
+    let r = s.compress_with(&p, &|at| match at {
+        Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
+        Step::AfterUseCheck => handle.borrow_mut().take().unwrap().write_all_at(b"CHANGED!", 0).unwrap(),
+        _ => {}
+    });
+    assert_eq!(r.unwrap(), Outcome::Skipped(Why::Changed));
+    assert!(std::fs::read_to_string(&p).unwrap().starts_with("CHANGED!"));
+    assert!(s.left_behind().is_empty());
+
+    // For real: another program that writes after the swap, then closes the file.
+    for wait in ["0", "0.02", "0.05", "0.1", "0.15", "0.3"] {
+        let p = s.file(&format!("real-{wait}"));
+        let child = std::cell::RefCell::new(None);
+        let r = s.compress_with(&p, &|at| match at {
+            Step::BeforeSwap => {
+                let file = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+                let script = format!("sleep {wait}; echo late");
+                *child.borrow_mut() = Some(Command::new("/bin/sh").args(["-c", &script]).stdout(file).spawn().unwrap());
+            }
+            _ => {}
+        });
+        child.borrow_mut().as_mut().unwrap().wait().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text("original") + "late\n", "{wait}: {r:?}");
+        assert!(s.left_behind().is_empty());
+    }
 }
 
 #[test]
@@ -356,13 +482,14 @@ fn two_changes_at_once_lose_nothing() {
             handle.borrow().as_ref().unwrap().write_all_at(b"HANDLE!!", 0).unwrap();
             std::fs::write(&p, text("newer")).unwrap();
         }
-        Step::BeforeCheck => {}
+        _ => {}
     });
     assert!(r.is_err());
     assert_eq!(std::fs::read_to_string(&p).unwrap(), text("newer"));
     let left = s.left_behind();
-    assert!(left.len() == 1 && left[0].starts_with(KEPT), "{left:?}");
-    assert!(std::fs::read_to_string(s.root.join("scratch").join(&left[0])).unwrap().starts_with("HANDLE!!"));
+    let kept: Vec<&String> = left.iter().filter(|n| !n.ends_with(NOTE)).collect();
+    assert!(left.len() == 2 && kept.len() == 1 && kept[0].starts_with(KEPT), "{left:?}");
+    assert!(std::fs::read_to_string(s.root.join("scratch").join(kept[0])).unwrap().starts_with("HANDLE!!"));
     s.scratch.clear().unwrap();
     assert_eq!(s.left_behind(), left);
 }
@@ -435,7 +562,7 @@ fn scratch_is_private_and_cleans_up() {
     std::fs::write(dir.join("new-1-1"), "").unwrap();
     assert_eq!(s.left_behind().len(), 2);
     std::fs::write(dir.join("kept-1-2"), "kept").unwrap();
-    assert_eq!(s.scratch.clear().unwrap(), 0);
+    assert!(s.scratch.clear().unwrap().is_empty());
     assert_eq!(s.left_behind(), ["kept-1-2"]);
 
     std::fs::create_dir(s.root.join("open")).unwrap();
@@ -461,7 +588,7 @@ fn killed_after_the_swap() {
     let path = root.join("files/f");
     let _ = compress(&path, &scratch, &|_, _| Ok(true), &|| false, &|at| match at {
         // A newer save that the swap takes out of the folder: the only copy of it.
-        Step::BeforeSwap => {
+        Step::BeforeSwap if std::env::var_os("COMPACTINATOR_KILL_SAVE").is_some() => {
             std::fs::write(root.join("files/new"), text("newer")).unwrap();
             std::fs::rename(root.join("files/new"), &path).unwrap();
         }
@@ -472,72 +599,224 @@ fn killed_after_the_swap() {
                 std::thread::park();
             }
         }
-        Step::BeforeCheck => {}
+        _ => {}
     });
     unreachable!();
 }
 
-#[test]
-fn a_kill_after_the_swap_loses_nothing() {
+/// Has another copy of this program killed right after its swap.
+fn kill_after_swap(s: &Sandbox, newer_save: bool) {
     use std::os::unix::process::ExitStatusExt;
-    let s = Sandbox::new("kill");
-    s.file("f");
-    let status = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
         .args(["--ignored", "--exact", "mac::replace::tests::killed_after_the_swap"])
         .env("COMPACTINATOR_KILL_TEST", &s.root)
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
-    assert_eq!(status.signal(), Some(libc::SIGKILL));
-    let in_place = std::fs::read_to_string(s.path("f")).unwrap().lines().next().unwrap().to_string();
+        .stdout(Stdio::null());
+    if newer_save {
+        child.env("COMPACTINATOR_KILL_SAVE", "1");
+    }
+    assert_eq!(child.status().unwrap().signal(), Some(libc::SIGKILL));
+}
+
+#[test]
+fn a_kill_after_the_swap_loses_nothing() {
+    let s = Sandbox::new("kill");
+    let p = s.file("f");
+    kill_after_swap(&s, true);
+    let in_place = std::fs::read_to_string(&p).unwrap().lines().next().unwrap().to_string();
     let found = s.left_behind();
-    assert_eq!(s.scratch.clear().unwrap(), 1, "in place: {in_place}; scratch had {found:?}");
+    let messages = s.scratch.clear().unwrap();
+    assert_eq!(messages.len(), 1, "in place: {in_place}; scratch had {found:?}");
+    // It says which file it is.
+    assert!(messages[0].starts_with(&*p.to_string_lossy()), "{messages:?}");
     let left = s.left_behind();
-    assert!(left.len() == 1 && left[0].starts_with(KEPT), "{left:?}");
-    assert_eq!(std::fs::read_to_string(s.root.join("scratch").join(&left[0])).unwrap(), text("newer"));
-    assert_eq!(s.scratch.clear().unwrap(), 0);
+    let kept = left.iter().find(|n| n.starts_with(KEPT) && !n.ends_with(NOTE)).unwrap();
+    assert_eq!(std::fs::read_to_string(s.root.join("scratch").join(kept)).unwrap(), text("newer"));
+    assert!(s.scratch.clear().unwrap().is_empty());
     assert_eq!(s.left_behind(), left);
 }
 
-/// Someone keeps saving a file, by replacing it and by writing into it, while it's compressed over
-/// and over. Whatever was saved last has to be there, every time.
+#[test]
+fn a_kill_after_the_swap_leaves_no_duplicate() {
+    let s = Sandbox::new("kill-same");
+    let p = s.file("f");
+    kill_after_swap(&s, false);
+    assert!(compressed(&p));
+    assert_eq!(s.left_behind().len(), 2);
+    // A program still has the original open and may write to it: not yet.
+    let original = s.left_behind().into_iter().find(|n| !n.ends_with(NOTE)).unwrap();
+    let holder = Holder::new(&s.root.join("scratch").join(&original));
+    assert!(s.scratch.clear().unwrap().is_empty());
+    assert_eq!(s.left_behind().len(), 2);
+    drop(holder);
+    assert!(s.scratch.clear().unwrap().is_empty());
+    assert!(s.left_behind().is_empty(), "{:?}", s.left_behind());
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), text("original"));
+}
+
+/// The compressed file was saved again after the kill: what's left isn't a duplicate any more.
+#[test]
+fn a_kill_then_a_save_keeps_both() {
+    let s = Sandbox::new("kill-save");
+    let p = s.file("f");
+    kill_after_swap(&s, false);
+    std::fs::write(&p, text("newer")).unwrap();
+    assert_eq!(s.scratch.clear().unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), text("newer"));
+    let left = s.left_behind();
+    let kept = left.iter().find(|n| n.starts_with(KEPT) && !n.ends_with(NOTE)).unwrap();
+    assert_eq!(std::fs::read_to_string(s.root.join("scratch").join(kept)).unwrap(), text("original"));
+}
+
+/// Run by hand on real files: everything up to the swap, which it never gets to. Prints totals
+/// only, no file names. `COMPACTINATOR_DRY_RUN` is the folders, with `:` in between.
+#[test]
+#[ignore]
+fn dry_run() {
+    struct NoSwap;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    let Some(roots) = std::env::var_os("COMPACTINATOR_DRY_RUN") else { return };
+    crate::mac::pass::never_download();
+    std::panic::set_hook(Box::new(|info| {
+        if !info.payload().is::<NoSwap>() {
+            eprintln!("{info}");
+        }
+    }));
+    let s = Sandbox::new("dry");
+    let mut files = Vec::new();
+    let mut stack: Vec<PathBuf> = std::env::split_paths(&roots).collect();
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() && !["Mobile Documents", "CloudStorage"].iter().any(|n| e.file_name() == *n) {
+                stack.push(e.path());
+            } else if meta.is_file() && meta.len() > MIN_SIZE && meta.len() <= 64 << 20 {
+                files.push(e.path());
+            }
+        }
+    }
+    let tally: Mutex<BTreeMap<String, usize>> = Default::default();
+    let count = |what: String| *tally.lock().unwrap().entry(what).or_default() += 1;
+    let next = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(f) = files.get(next.fetch_add(1, Relaxed) as usize) {
+                    let run = std::panic::AssertUnwindSafe(|| {
+                        s.compress_with(f, &|_| std::panic::panic_any(NoSwap))
+                    });
+                    let result = match std::panic::catch_unwind(run) {
+                        Ok(Ok(outcome)) => format!("{outcome:?}"),
+                        Ok(Err(e)) => format!("ERROR {e}"),
+                        Err(p) if p.is::<NoSwap>() => "would be swapped in".into(),
+                        Err(_) => "PANIC".into(),
+                    };
+                    count(result);
+                    if let Ok(open) = open_at(
+                        libc::AT_FDCWD,
+                        &cstring(f.as_os_str().as_bytes()).unwrap(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                        0,
+                    ) {
+                        for (name, _) in xattrs(&open).unwrap_or_default() {
+                            count(format!("xattr {}", String::from_utf8_lossy(&name)));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    println!("DRY: {} files", files.len());
+    for (what, n) in tally.into_inner().unwrap() {
+        println!("DRY: {n:6}  {what}");
+    }
+    assert!(s.left_behind().is_empty());
+}
+
+/// Run by `survives_constant_saving`, as a program of its own: the in-use check leaves out the
+/// program it runs in. Saves a file over and over, and checks each save before the next one.
+#[test]
+#[ignore]
+fn saver() {
+    let Some(root) = std::env::var_os("COMPACTINATOR_SAVER").map(PathBuf::from) else { return };
+    let micros: u64 = std::env::var("COMPACTINATOR_SAVER_PAUSE").unwrap().parse().unwrap();
+    let one = std::time::Duration::from_micros(micros);
+    let (p, new) = (root.join("files/f"), root.join("files/new"));
+    let mut stale = 0;
+    for i in 0..300u32 {
+        let contents = text(&format!("save {i}"));
+        if i % 2 == 0 {
+            std::fs::write(&new, &contents).unwrap();
+            std::fs::rename(&new, &p).unwrap();
+        } else {
+            std::fs::write(&p, &contents).unwrap();
+        }
+        std::thread::sleep(one * (i % 41) / 20);
+        let started = std::time::Instant::now();
+        let mut first = true;
+        loop {
+            let seen = std::fs::read_to_string(&p).unwrap();
+            if seen == contents {
+                break;
+            }
+            if first {
+                first = false;
+                stale += 1;
+                println!("STALE: save {i} read as {:?}", seen.lines().next());
+            }
+            assert!(started.elapsed().as_secs() < 10, "save {i} was lost");
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        if !first {
+            println!("STALE: save {i} back after {:?}", started.elapsed());
+        }
+    }
+    std::fs::write(root.join("stale"), stale.to_string()).unwrap();
+}
+
+/// Another program keeps saving a file, by replacing it and by writing into it, while it's
+/// compressed over and over. Whatever was saved last has to be there, every time.
 #[test]
 fn survives_constant_saving() {
-    use std::sync::atomic::AtomicBool;
     let s = Sandbox::new("busy");
     let p = s.file("f");
     // Saves are spread over twice the time a compression takes, so they land at every point of one.
     let started = std::time::Instant::now();
     assert!(matches!(s.compress(&p).unwrap(), Outcome::Compressed { .. }));
     let one = started.elapsed();
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let saver = scope.spawn(|| {
-            for i in 0..300u32 {
-                let contents = text(&format!("save {i}"));
-                if i % 2 == 0 {
-                    std::fs::write(s.path("new"), &contents).unwrap();
-                    std::fs::rename(s.path("new"), &p).unwrap();
-                } else {
-                    std::fs::write(&p, &contents).unwrap();
-                }
-                std::thread::sleep(one * (i % 41) / 20);
-                assert!(std::fs::read_to_string(&p).unwrap() == contents, "save {i} was lost");
-            }
-            done.store(true, Relaxed);
-        });
-        let (mut compressions, mut changed, mut other) = (0, 0, 0);
-        while !done.load(Relaxed) && !saver.is_finished() {
-            match s.compress(&p) {
-                Ok(Outcome::Compressed { .. }) => compressions += 1,
-                Ok(Outcome::Skipped(Why::Changed)) => changed += 1,
-                _ => other += 1,
-            }
+    let mut saver = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture", "mac::replace::tests::saver"])
+        .env("COMPACTINATOR_SAVER", &s.root)
+        .env("COMPACTINATOR_SAVER_PAUSE", one.as_micros().to_string())
+        .spawn()
+        .unwrap();
+    let (mut compressions, mut changed, mut in_use, mut other) = (0, 0, 0, 0);
+    let mut errors = Vec::new();
+    let status = loop {
+        match s.compress(&p) {
+            Ok(Outcome::Compressed { .. }) => compressions += 1,
+            Ok(Outcome::Skipped(Why::Changed)) => changed += 1,
+            Ok(Outcome::Skipped(Why::InUse)) => in_use += 1,
+            Ok(_) => other += 1,
+            Err(e) => errors.push(e.to_string()),
         }
-        println!("BUSY: one takes {one:?}, compressed {compressions}, changed meanwhile {changed}, other {other}");
-        assert!(compressions >= 10 && changed >= 10, "the two never met: {compressions}, {changed}");
-    });
+        if let Some(status) = saver.try_wait().unwrap() {
+            break status;
+        }
+    };
+    errors.sort();
+    errors.dedup();
+    println!("BUSY: one takes {one:?}, compressed {compressions}, changed {changed}, in use {in_use}, other {other}");
+    println!("BUSY: errors {errors:?}, left {:?}", s.left_behind());
+    assert!(status.success(), "a save was lost");
+    assert!(errors.iter().all(|e| e.contains("changed twice at once")), "{errors:?}");
     assert_eq!(std::fs::read_to_string(&p).unwrap(), text("save 299"));
+    let stale: u32 = std::fs::read_to_string(s.root.join("stale")).unwrap().parse().unwrap();
+    println!("BUSY: the older version was seen {stale} times");
+    assert!(compressions >= 10 && changed >= 10, "the two never met: {compressions}, {changed}");
+    // A save can land between the last look and the swap, but those are next to each other.
+    assert!(stale <= 3, "the older version was seen {stale} times");
 }
 
 #[test]
