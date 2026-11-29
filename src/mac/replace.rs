@@ -144,6 +144,25 @@ fn open_at(dir: RawFd, name: &CStr, flags: c_int, mode: c_int) -> io::Result<Fil
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Opens someone's file to read, never through a link and never waiting (a pipe would).
+/// While another program saves into a compressed file, macOS decompresses it first, and opening it
+/// at that moment can fail. So those errors get a few more tries; one that stays is reported.
+fn open_file(dir: &File, name: &CStr) -> io::Result<File> {
+    const TRIES: u32 = 10;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    for tried in 0..TRIES {
+        match open_at(dir.as_raw_fd(), name, flags, 0) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOATTR | libc::EIO)) => {
+                #[cfg(test)]
+                println!("OPENING AGAIN, try {}: {e}", tried + 1);
+                std::thread::sleep(Duration::from_millis(5 << tried.min(5)));
+            }
+            other => return other,
+        }
+    }
+    open_at(dir.as_raw_fd(), name, flags, 0)
+}
+
 /// Opens a folder, refusing a link anywhere in its path.
 fn open_dir(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
@@ -478,7 +497,7 @@ impl Scratch {
             return Ok(Leftover::InUse);
         }
         let dir = open_dir(parent)?;
-        let placed = open_at(dir.as_raw_fd(), &cstring(file_name.as_bytes())?, flags, 0)?;
+        let placed = open_file(&dir, &cstring(file_name.as_bytes())?)?;
         let (a, b) = (stat(&left)?, stat(&placed)?);
         let same = id(&b) == (self.volume, inode)
             && b.st_flags & UF_COMPRESSED != 0
@@ -630,8 +649,7 @@ pub fn compress(
     };
     let dir = copying("opening the folder", open_dir(parent))?;
     let name = cstring(name.as_bytes())?;
-    // Non-blocking: opening a pipe would wait forever.
-    let file = match open_at(dir.as_raw_fd(), &name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
+    let file = match open_file(&dir, &name) {
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Outcome::Skipped(Why::NotAFile)),
         other => copying("opening the file", other)?,
     };

@@ -47,7 +47,7 @@ jobs:
         run: |
           for i in $(seq 10); do
             "$TESTS" --nocapture > all.log 2>&1 || { echo "run $i"; cat all.log; exit 1; }
-            grep -E 'CHANGED WHILE READ|BUSY: (one|the)' all.log | sort | uniq -c
+            grep -E 'OPENING AGAIN|CHANGED WHILE READ|BUSY: (one|the)' all.log | sort | uniq -c
           done
           echo "10 passed"
       - name: Speed
