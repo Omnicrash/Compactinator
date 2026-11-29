@@ -187,9 +187,11 @@ pub fn uncompress(path: &Path, ntfs: bool) -> std::io::Result<()> {
     };
     match r.map_err(io_error) {
         // Opening a WOF file for writing already took it back to plain: nothing left to remove.
-        Err(e) if !ntfs && e.raw_os_error() == Some(NOT_EXTERNALLY_BACKED) => Ok(()),
-        other => other,
+        Err(e) if !ntfs && e.raw_os_error() == Some(NOT_EXTERNALLY_BACKED) => {}
+        other => other?,
     }
+    // The plain data goes to the drive before LZX starts changing the file again.
+    file.sync_all()
 }
 
 /// ERROR_OBJECT_NOT_EXTERNALLY_BACKED
@@ -197,3 +199,24 @@ const NOT_EXTERNALLY_BACKED: i32 = 342;
 
 /// WOF's number for LZX.
 pub const LZX: u32 = 1;
+
+/// Compresses a test file the weaker way: with this WOF algorithm, or the old NTFS compression.
+#[cfg(test)]
+pub fn compress_weaker(path: &Path, algorithm: Option<u32>) -> std::io::Result<()> {
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
+    let file = std::fs::OpenOptions::new().read(true).write(algorithm.is_none()).open(path)?;
+    let handle = HANDLE(file.as_raw_handle());
+    match algorithm {
+        Some(algorithm) => {
+            let info = WOF_FILE_COMPRESSION_INFO_V1 { Algorithm: algorithm, Flags: 0 };
+            let size = std::mem::size_of_val(&info) as u32;
+            unsafe { WofSetFileDataLocation(handle, WOF_PROVIDER_FILE, (&info as *const WOF_FILE_COMPRESSION_INFO_V1).cast(), size) }
+        }
+        None => {
+            let default: u16 = 1;
+            unsafe { DeviceIoControl(handle, FSCTL_SET_COMPRESSION, Some((&default as *const u16).cast()), 2, None, 0, None, None) }
+        }
+    }
+    .map_err(io_error)
+}

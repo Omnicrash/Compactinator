@@ -281,3 +281,121 @@ impl Ticker<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const XPRESS: [u32; 3] = [0, 2, 3];
+    const NTFS: u32 = u32::MAX;
+
+    struct Sandbox(PathBuf);
+
+    impl Sandbox {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("compactinator-test-{}-{name}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Sandbox(dir)
+        }
+
+        /// A file that shrinks, compressed the weaker way, and its contents.
+        fn weak(&self, size: usize, kind: u32) -> (PathBuf, Vec<u8>) {
+            let path = self.0.join(format!("{kind}-{size}.txt"));
+            let data: Vec<u8> = (0u64..).flat_map(|i| format!("line {i} {}\n", i.wrapping_mul(2_654_435_761) % 997).into_bytes()).take(size).collect();
+            std::fs::write(&path, &data).unwrap();
+            wof::compress_weaker(&path, (kind != NTFS).then_some(kind)).unwrap();
+            assert!(wof::size_on_disk(&path).unwrap() < size as u64, "{path:?} isn't compressed to begin with");
+            if kind != NTFS {
+                assert_eq!(wof::state(&path).unwrap(), State::Wof(kind));
+            }
+            (path, data)
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn job(path: &Path) -> Job {
+        let meta = std::fs::metadata(path).unwrap();
+        Job {
+            ntfs: meta.file_attributes() & ATTR_COMPRESSED != 0,
+            path: path.into(),
+            root: 0,
+            size: meta.len(),
+            time: meta.last_write_time(),
+        }
+    }
+
+    fn run_one(job: &Job) -> Progress {
+        let progress = Progress::default();
+        handle(job, "test", &(AtomicU64::new(0), AtomicU64::new(0)), &progress, &Mutex::new(SkipList::default()));
+        progress
+    }
+
+    /// Weaker compression is removed and replaced with LZX; the contents and dates stay the same.
+    /// 40 MB is above the size where a file is normally sampled first.
+    #[test]
+    fn weaker_compression_becomes_lzx() {
+        let s = Sandbox::new("lzx");
+        for kind in XPRESS.into_iter().chain([NTFS]) {
+            for size in [20_000, 3 << 20, 40 << 20] {
+                let (path, data) = s.weak(size, kind);
+                let job = job(&path);
+                assert_eq!(job.ntfs, kind == NTFS);
+                let created = std::fs::metadata(&path).unwrap().creation_time();
+                let p = run_one(&job);
+                assert_eq!(p.errors.lock().unwrap().as_slice(), &[] as &[String]);
+                assert_eq!(p.compressed.load(Relaxed), 1);
+                assert_eq!(wof::state(&path).unwrap(), State::Wof(wof::LZX));
+                assert!(std::fs::read(&path).unwrap() == data, "contents changed: {path:?}");
+                let meta = std::fs::metadata(&path).unwrap();
+                assert_eq!((meta.last_write_time(), meta.creation_time()), (job.time, created), "dates changed: {path:?}");
+                assert_eq!(meta.file_attributes() & ATTR_COMPRESSED, 0);
+            }
+        }
+    }
+
+    /// Removing the compression leaves a plain file with the same contents.
+    #[test]
+    fn uncompressing_gives_a_plain_file() {
+        let s = Sandbox::new("plain");
+        for kind in XPRESS.into_iter().chain([NTFS]) {
+            let (path, data) = s.weak(3 << 20, kind);
+            wof::uncompress(&path, kind == NTFS).unwrap();
+            assert_eq!(wof::state(&path).unwrap(), State::Plain);
+            assert_eq!(std::fs::metadata(&path).unwrap().file_attributes() & ATTR_COMPRESSED, 0);
+            assert!(wof::size_on_disk(&path).unwrap() >= data.len() as u64);
+            assert!(std::fs::read(&path).unwrap() == data, "contents changed: {path:?}");
+        }
+    }
+
+    /// Nothing left to remove (error 342) still counts as removed.
+    #[test]
+    fn uncompressing_a_plain_file_works() {
+        let s = Sandbox::new("342");
+        let path = s.0.join("plain.txt");
+        std::fs::write(&path, "plain ".repeat(5000)).unwrap();
+        wof::uncompress(&path, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "plain ".repeat(5000));
+    }
+
+    /// A file another program has open for writing is reported, and stays as it was.
+    #[test]
+    fn a_file_open_elsewhere_is_left_alone() {
+        let s = Sandbox::new("open");
+        let (path, data) = s.weak(3 << 20, NTFS);
+        let job = job(&path);
+        let on_disk = wof::size_on_disk(&path);
+        let other = std::fs::OpenOptions::new().read(true).write(true).share_mode(0x7).open(&path).unwrap();
+        let p = run_one(&job);
+        assert_eq!((p.compressed.load(Relaxed), p.error_count.load(Relaxed)), (0, 1));
+        drop(other);
+        assert_eq!(wof::size_on_disk(&path), on_disk);
+        assert_ne!(std::fs::metadata(&path).unwrap().file_attributes() & ATTR_COMPRESSED, 0);
+        assert!(std::fs::read(&path).unwrap() == data);
+    }
+}
