@@ -111,6 +111,30 @@ fn check(rc: c_int) -> io::Result<c_int> {
     if rc == -1 { Err(io::Error::last_os_error()) } else { Ok(rc) }
 }
 
+/// An error from reading the original, as opposed to anything about our copy.
+#[derive(Debug)]
+struct Original(&'static str, io::Error);
+
+impl std::fmt::Display for Original {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for Original {}
+
+fn original<T>(what: &'static str, r: io::Result<T>) -> io::Result<T> {
+    r.map_err(|e| io::Error::new(e.kind(), Original(what, e)))
+}
+
+/// Says what went wrong with the copy. Never taken for a change to the original.
+fn copying<T>(what: &'static str, r: io::Result<T>) -> io::Result<T> {
+    r.map_err(|e| match e.get_ref() {
+        Some(inner) if inner.is::<Original>() => e,
+        _ => io::Error::new(e.kind(), format!("{what}: {e}")),
+    })
+}
+
 fn cstring(bytes: &[u8]) -> io::Result<CString> {
     CString::new(bytes).map_err(|_| io::ErrorKind::InvalidInput.into())
 }
@@ -615,40 +639,68 @@ pub fn compress(
     if let Some(why) = refuse(&first, scratch.volume) {
         return Ok(Outcome::Skipped(why));
     }
-    if has_compressed_data(&file) {
+    match replace(path, scratch, &dir, &name, &file, &first, worth_it, stop, hook) {
+        // Reading a file another program is saving at that moment can fail, for instance while
+        // macOS decompresses it to be written to. Only for reads of the original, before the swap,
+        // and only when it really did change: anything about the copy stays an error.
+        Err(e) if e.get_ref().is_some_and(|i| i.is::<Original>()) && !same_file(&file, &first)? => {
+            #[cfg(test)]
+            println!("CHANGED WHILE READ: {e}");
+            Ok(Outcome::Skipped(Why::Changed))
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace(
+    path: &Path,
+    scratch: &Scratch,
+    dir: &File,
+    name: &CStr,
+    file: &File,
+    first: &libc::stat,
+    worth_it: &dyn Fn(&File, u64) -> io::Result<bool>,
+    stop: &dyn Fn() -> bool,
+    hook: &dyn Fn(Step),
+) -> io::Result<Outcome> {
+    if has_compressed_data(file) {
         return Ok(Outcome::Skipped(Why::ResourceFork));
     }
-    let before = Snapshot::of(&file)?;
+    let before = original("reading the file's details", Snapshot::of(file))?;
     if before.acl {
         return Ok(Outcome::Skipped(Why::Acl));
     }
     let size = first.st_size as u64;
     // This check takes longer than compressing a small file. It's always done around the swap;
     // here it only saves the work.
-    if size > CHECK_EARLY_ABOVE && in_use(&file)? {
+    if size > CHECK_EARLY_ABOVE && in_use(file)? {
         return Ok(Outcome::Skipped(Why::InUse));
     }
-    let added = added_time(&file);
-    if !worth_it(&file, size)? {
+    let added = added_time(file);
+    if !original("reading samples", worth_it(file, size))? {
         return Ok(Outcome::NotWorthIt);
     }
 
     // The copy, with everything but its place.
     let mut temp = scratch.temp()?;
-    check(unsafe { fcopyfile(file.as_raw_fd(), temp.file.as_raw_fd(), std::ptr::null_mut(), COPYFILE_XATTR) })?;
-    if xattrs(&temp.file)? != before.xattrs {
-        return Ok(Outcome::Skipped(if same_file(&file, &first)? { Why::Attributes } else { Why::Changed }));
+    // Reads the original and writes the copy, so it isn't taken for either.
+    copying("copying the attributes", check(unsafe {
+        fcopyfile(file.as_raw_fd(), temp.file.as_raw_fd(), std::ptr::null_mut(), COPYFILE_XATTR)
+    }))?;
+    if copying("reading the copy's attributes", xattrs(&temp.file))? != before.xattrs {
+        return Ok(Outcome::Skipped(if same_file(file, first)? { Why::Attributes } else { Why::Changed }));
     }
-    match write_compressed(&file, &temp.file, size, stop)? {
+    match copying("writing the copy", write_compressed(file, &temp.file, size, stop))? {
         Written::Done => {}
         Written::NotWorthIt => return Ok(Outcome::NotWorthIt),
         Written::Short => return Ok(Outcome::Skipped(Why::Changed)),
         Written::Stopped => return Ok(Outcome::Stopped),
     }
     let fd = temp.file.as_raw_fd();
-    check(unsafe { libc::fchown(fd, first.st_uid, first.st_gid) })?;
-    check(unsafe { libc::fchmod(fd, first.st_mode & 0o777) })?;
-    check(unsafe { libc::fchflags(fd, first.st_flags | UF_COMPRESSED) })?;
+    copying("setting the copy's owner", check(unsafe { libc::fchown(fd, first.st_uid, first.st_gid) }))?;
+    copying("setting the copy's permissions", check(unsafe { libc::fchmod(fd, first.st_mode & 0o777) }))?;
+    copying("setting the copy's flags", check(unsafe { libc::fchflags(fd, first.st_flags | UF_COMPRESSED) }))?;
     let copy = stat(&temp.file)?;
     if copy.st_flags & UF_COMPRESSED == 0 {
         return Err(io::Error::other("macOS didn't accept the compressed copy"));
@@ -658,14 +710,15 @@ pub fn compress(
     }
 
     // Read back from the disk, not from memory, and compared with the original.
-    check(unsafe { libc::fsync(fd) })?;
-    match same_contents(&file, &open_at(scratch.dir.as_raw_fd(), &temp.name, libc::O_RDONLY | libc::O_NOFOLLOW, 0)?, size, stop)? {
+    copying("writing the copy to the disk", check(unsafe { libc::fsync(fd) }))?;
+    let reread = open_at(scratch.dir.as_raw_fd(), &temp.name, libc::O_RDONLY | libc::O_NOFOLLOW, 0);
+    match copying("reading the copy back", reread.and_then(|c| same_contents(file, &c, size, stop)))? {
         Some(true) => {}
-        Some(false) if same_file(&file, &first)? => return Err(io::Error::other("the compressed copy read back differently")),
+        Some(false) if same_file(file, first)? => return Err(io::Error::other("the compressed copy read back differently")),
         Some(false) => return Ok(Outcome::Skipped(Why::Changed)),
         None => return Ok(Outcome::Stopped),
     }
-    set_times(
+    let dates = set_times(
         &temp.file,
         ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME,
         &mut [
@@ -673,30 +726,31 @@ pub fn compress(
             timespec(first.st_mtime, first.st_mtime_nsec),
             timespec(first.st_atime, first.st_atime_nsec),
         ],
-    )?;
-    let after = Snapshot::of(&temp.file)?;
+    );
+    copying("setting the copy's dates", dates)?;
+    let after = copying("reading the copy's details", Snapshot::of(&temp.file))?;
     if after != before {
         // A save between the first looks at the file isn't the copy's fault.
-        if !same_file(&file, &first)? {
+        if !same_file(file, first)? {
             return Ok(Outcome::Skipped(Why::Changed));
         }
         return Err(io::Error::other(format!("the copy didn't keep everything ({})", difference(&before, &after))));
     }
-    scratch.write_note(&temp.name, path)?;
+    copying("writing the note", scratch.write_note(&temp.name, path))?;
     // Asks the drive itself to write everything out; a plain fsync on a Mac doesn't.
-    check(unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })?;
+    copying("writing everything to the drive", check(unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }))?;
 
     // The name has to still stand for the very file that was copied, untouched and unused.
     hook(Step::BeforeCheck);
     // Looked at again after the in-use check: that takes long enough for a save to slip in, and
     // after the swap, programs would get the older version until it's put back.
     let in_place = || -> io::Result<bool> {
-        Ok(same_file(&file, &first)? && id_at(&dir, &name).ok() == Some(id(&first)))
+        Ok(same_file(file, first)? && id_at(dir, name).ok() == Some(id(first)))
     };
     if !in_place()? {
         return Ok(Outcome::Skipped(Why::Changed));
     }
-    if in_use(&file)? {
+    if in_use(file)? {
         return Ok(Outcome::Skipped(Why::InUse));
     }
     hook(Step::BeforeLastLook);
@@ -704,15 +758,15 @@ pub fn compress(
         return Ok(Outcome::Skipped(Why::Changed));
     }
     hook(Step::BeforeSwap);
-    match swap_in(scratch, &temp.name, &dir, &name) {
+    match swap_in(scratch, &temp.name, dir, name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Skipped(Why::Changed)),
-        other => other?,
+        other => copying("swapping the files", other)?,
     }
     hook(Step::AfterSwap);
 
     // The original is safe in the scratch folder now. It's only thrown away when it really is the
     // file that was copied, unchanged, with no program holding on to it.
-    let why = match still_original(&file, &first, &before, scratch, &temp.name, hook) {
+    let why = match still_original(file, first, &before, scratch, &temp.name, hook) {
         Ok(None) => {
             // Set by the swap, so it can only go back now. No other date is touched here: the file
             // may have been saved again already.
@@ -722,9 +776,9 @@ pub fn compress(
             return Ok(Outcome::Compressed { on_disk: copy.st_blocks as u64 * 512 });
         }
         Ok(Some(why)) => Ok(Outcome::Skipped(why)),
-        Err(e) => Err(e),
+        Err(e) => copying("checking the original after the swap", Err(e)),
     };
-    put_back(&mut temp, &copy, &before, &dir, &name, path, hook)?;
+    put_back(&mut temp, &copy, &before, dir, name, path, hook)?;
     why
 }
 
@@ -869,7 +923,7 @@ fn write_compressed(from: &File, to: &File, size: u64, stop: &dyn Fn() -> bool) 
         let n = (size - at).min(BLOCK_SIZE as u64) as usize;
         match from.read_exact_at(&mut input[..n], at) {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Written::Short),
-            other => other?,
+            other => original("reading the file", other)?,
         }
         let packed = compressor.compress(&mut output, &input[..n], 0)?;
         total += packed as u64;
@@ -908,7 +962,7 @@ fn same_contents(a: &File, b: &File, size: u64, stop: &dyn Fn() -> bool) -> io::
         b.read_exact_at(&mut right[..n], at)?;
         match a.read_exact_at(&mut left[..n], at) {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Some(false)),
-            other => other?,
+            other => original("comparing with the file", other)?,
         }
         if left[..n] != right[..n] {
             return Ok(Some(false));
@@ -916,7 +970,7 @@ fn same_contents(a: &File, b: &File, size: u64, stop: &dyn Fn() -> bool) -> io::
         at += n as u64;
     }
     // Neither may go on past the end.
-    Ok(Some(a.read_at(&mut left[..1], size)? == 0 && b.read_at(&mut right[..1], size)? == 0))
+    Ok(Some(original("comparing with the file", a.read_at(&mut left[..1], size))? == 0 && b.read_at(&mut right[..1], size)? == 0))
 }
 
 #[cfg(test)]
