@@ -1,4 +1,4 @@
-//! macOS: volumes, APFS transparent compression (LZFSE, through applesauce), launchd and the admin
+//! macOS: volumes, APFS transparent compression (LZFSE), launchd and the admin
 //! helper that runs passes with admin rights.
 
 pub mod drives;
@@ -6,6 +6,7 @@ pub mod helper;
 pub mod openfiles;
 pub mod pass;
 pub mod priority;
+pub mod replace;
 pub mod schedule;
 
 use std::os::darwin::fs::MetadataExt;

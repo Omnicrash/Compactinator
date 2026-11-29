@@ -1,22 +1,18 @@
-//! One compression pass on a Mac: APFS transparent compression with LZFSE, through applesauce.
-//! Files go in small batches so Stop and the idle check get a say between batches, and every batch
-//! leaves out files that some app has open.
+//! One compression pass on a Mac: APFS transparent compression with LZFSE. `replace` does the one
+//! thing that changes files. Files go in small batches, and every batch leaves out files that some
+//! app has open.
 
-use std::collections::HashSet;
-use std::os::unix::fs::MetadataExt;
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use applesauce::compressor::Kind;
-use applesauce::progress::{Progress as SauceProgress, SkipReason, Task};
-
+use super::replace::{self, Outcome, Scratch};
 use crate::pass::{Progress, Target};
 use crate::store::{RootStats, SkipList, path_key};
 
-/// Files this small can't get smaller on disk.
-const MIN_SIZE: u64 = 4096;
 const MAX_LISTED_ERRORS: usize = 1000;
 /// A batch ends at this many files or bytes, whichever comes first: it bounds how long Stop waits.
 const BATCH_FILES: usize = 64;
@@ -24,9 +20,6 @@ const BATCH_BYTES: u64 = 256 << 20;
 /// A file is worth compressing when its samples predict at least 5% savings, or at least 1 GB.
 const WORTH_IT: f64 = 0.95;
 const WORTH_IT_BYTES: f64 = (1u64 << 30) as f64;
-/// applesauce gives up on a file that ends up above this fraction of its size. Looser than
-/// `WORTH_IT`, so a big file the samples approved for its 1 GB isn't dropped halfway.
-const GIVE_UP_ABOVE: f64 = 0.995;
 /// Above this size a file is test-compressed in samples first.
 const SAMPLE_ABOVE: u64 = 16 << 20;
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
@@ -57,7 +50,7 @@ struct Job {
 
 pub fn run(
     targets: &[Target],
-    _threads: usize,
+    threads: usize,
     background: bool,
     progress: &Progress,
     skip: &Mutex<SkipList>,
@@ -66,16 +59,26 @@ pub fn run(
     if background {
         super::priority::background_thread();
     }
+    never_download();
     let skipped_types = crate::store::Config::load().skipped_types();
     let roots: Vec<String> = targets.iter().map(|t| t.path.to_string_lossy().to_lowercase()).collect();
     let tally: Vec<(AtomicU64, AtomicU64)> = roots.iter().map(|_| Default::default()).collect();
-    let mut compressor = applesauce::FileCompressor::new();
+    let workers = Workers { threads, background };
     let mut last_checkpoint = Instant::now();
     let mut complete = vec![true; targets.len()];
     let mut batch: Vec<Job> = Vec::new();
     let mut batch_bytes = 0u64;
 
     'roots: for (i, t) in targets.iter().enumerate() {
+        // Batches never span two targets, so each has one volume and one scratch folder.
+        let scratch = match open_scratch(&t.path, progress) {
+            Ok(s) => s,
+            Err(e) => {
+                error(progress, &t.path, &format!("can't be compressed safely: {e}"));
+                complete[i] = false;
+                continue;
+            }
+        };
         let mut stack = vec![t.path.clone()];
         while let Some(dir) = stack.pop() {
             if progress.pause.load(Relaxed) {
@@ -109,7 +112,8 @@ pub fn run(
                 let size = meta.len();
                 let path = entry.path();
                 let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                if size <= MIN_SIZE
+                if size <= replace::MIN_SIZE
+                    || size >= replace::MAX_SIZE
                     || super::is_cloud_only(&meta)
                     || meta.nlink() > 1
                     || SKIPPED_EXTENSIONS.contains(&ext.as_str())
@@ -126,7 +130,7 @@ pub fn run(
                 batch_bytes += size;
                 batch.push(Job { path, root: i, size, time: meta.mtime() as u64 });
                 if batch.len() >= BATCH_FILES || batch_bytes >= BATCH_BYTES {
-                    compress_batch(&mut compressor, &mut batch, &roots, &tally, progress, skip);
+                    compress_batch(&workers, &scratch, &mut batch, &roots, &tally, progress, skip);
                     batch_bytes = 0;
                     if last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
                         checkpoint();
@@ -144,9 +148,12 @@ pub fn run(
                 }
             }
         }
-    }
-    if !progress.cancel.load(Relaxed) {
-        compress_batch(&mut compressor, &mut batch, &roots, &tally, progress, skip);
+        compress_batch(&workers, &scratch, &mut batch, &roots, &tally, progress, skip);
+        batch_bytes = 0;
+        if progress.cancel.load(Relaxed) {
+            complete[i] = false;
+            break;
+        }
     }
 
     let mut skip = skip.lock().unwrap();
@@ -168,66 +175,163 @@ fn has_database_companion(path: &Path) -> bool {
     })
 }
 
+struct Workers {
+    threads: usize,
+    background: bool,
+}
+
+/// Opening a cloud file that isn't on this Mac fails instead of downloading it, for this whole
+/// process: a file can be taken off the Mac between the check and the opening.
+fn never_download() {
+    const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3;
+    const IOPOL_SCOPE_PROCESS: i32 = 0;
+    const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: i32 = 1;
+    unsafe extern "C" {
+        fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32;
+    }
+    unsafe {
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+            IOPOL_SCOPE_PROCESS,
+            IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+        );
+    }
+}
+
+/// The private folder for copies on the target's volume, emptied of what a killed pass left there.
+/// Only called while holding the pass lock.
+fn open_scratch(target: &Path, progress: &Progress) -> std::io::Result<Scratch> {
+    let volume = std::fs::symlink_metadata(target)?.dev();
+    let home = if super::is_admin() {
+        super::ensure_state_dir()?;
+        super::state_dir()
+    } else {
+        // Only for tests: the person's own temp folder.
+        std::fs::canonicalize(std::env::temp_dir())?
+    };
+    let (parent, name) = if std::fs::symlink_metadata(&home)?.dev() == volume {
+        (home, "copies")
+    } else {
+        let root = target.ancestors().filter(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.dev() == volume)).last();
+        (root.unwrap_or(target).to_path_buf(), ".Compactinator")
+    };
+    let scratch = Scratch::open(&parent, name)?;
+    if scratch.volume() != volume as i64 {
+        return Err(std::io::Error::other("no place for temporary copies on this volume"));
+    }
+    let put_aside = scratch.clear()?;
+    if put_aside > 0 {
+        error(progress, &parent.join(name), &format!("{put_aside} files from an interrupted pass were kept here"));
+    }
+    scratch.can_swap()?;
+    Ok(scratch)
+}
+
 fn compress_batch(
-    compressor: &mut applesauce::FileCompressor,
+    workers: &Workers,
+    scratch: &Scratch,
     batch: &mut Vec<Job>,
     roots: &[String],
     tally: &[(AtomicU64, AtomicU64)],
     progress: &Progress,
     skip: &Mutex<SkipList>,
 ) {
-    if batch.is_empty() {
+    if batch.is_empty() || progress.cancel.load(Relaxed) {
+        batch.clear();
         return;
     }
     let open = super::openfiles::open_files();
-    let mut go: Vec<Job> = Vec::new();
-    for job in batch.drain(..) {
-        let root = &roots[job.root];
-        let key = path_key(&job.path);
-        if open.contains(&job.path) || skip.lock().unwrap().contains(root, key, job.size, job.time) {
-            continue;
-        }
-        if job.size > SAMPLE_ABOVE {
-            match sample_ratio(&job.path, job.size) {
-                Ok(r) if r < WORTH_IT || (1.0 - r) * job.size as f64 >= WORTH_IT_BYTES => {}
-                Ok(_) => {
-                    skip.lock().unwrap().insert(root, key, job.size, job.time);
-                    continue;
+    let jobs: Vec<Job> = batch
+        .drain(..)
+        .filter(|job| {
+            !open.contains(&job.path)
+                && !skip.lock().unwrap().contains(&roots[job.root], path_key(&job.path), job.size, job.time)
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.threads.min(jobs.len()) {
+            scope.spawn(|| {
+                if workers.background {
+                    super::priority::background_thread();
                 }
-                Err(e) => {
-                    error(progress, &job.path, &e.to_string());
-                    continue;
+                loop {
+                    // Stop is a pause: files in work are finished, unless it's taken back.
+                    while progress.hold() {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if progress.cancel.load(Relaxed) {
+                        return;
+                    }
+                    let Some(job) = jobs.get(next.fetch_add(1, Relaxed)) else { return };
+                    let _working = Working::start(progress, job);
+                    compress_one(job, scratch, roots, tally, progress, skip);
                 }
-            }
+            });
         }
-        go.push(job);
-    }
-    if go.is_empty() {
-        return;
-    }
-    let reporter = Reporter { working: progress.working.clone(), ..Default::default() };
-    let paths: Vec<&Path> = go.iter().map(|j| j.path.as_path()).collect();
-    compressor.recursive_compress(paths, Kind::Lzfse, GIVE_UP_ABOVE, 5, &reporter, true);
-    for (path, message) in reporter.errors.lock().unwrap().drain(..) {
-        // A file that didn't shrink enough is reported as an error too: not one for the person.
-        if !reporter.not_worth_it.lock().unwrap().contains(&path) {
-            error(progress, &path, &message);
+    });
+}
+
+fn compress_one(
+    job: &Job,
+    scratch: &Scratch,
+    roots: &[String],
+    tally: &[(AtomicU64, AtomicU64)],
+    progress: &Progress,
+    skip: &Mutex<SkipList>,
+) {
+    let root = &roots[job.root];
+    let worth_it = |file: &File, size: u64| -> std::io::Result<bool> {
+        if size <= SAMPLE_ABOVE {
+            return Ok(true);
         }
-    }
-    let not_worth_it = reporter.not_worth_it.lock().unwrap().clone();
-    for job in go {
-        if not_worth_it.contains(&job.path) {
-            skip.lock().unwrap().insert(&roots[job.root], path_key(&job.path), job.size, job.time);
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&job.path) else { continue };
-        if super::is_compressed(&meta) {
-            let on_disk = meta.blocks() * 512;
+        let r = sample_ratio(file, size)?;
+        Ok(r < WORTH_IT || (1.0 - r) * size as f64 >= WORTH_IT_BYTES)
+    };
+    // A scheduled pass stops halfway through a file when the Mac is used again.
+    let stop = || progress.cancel.load(Relaxed);
+    match replace::compress(&job.path, scratch, &worth_it, &stop, &|_| {}) {
+        Ok(Outcome::Compressed { on_disk }) => {
+            let saved = job.size.saturating_sub(on_disk);
             progress.compressed.fetch_add(1, Relaxed);
-            progress.add_saved(&roots[job.root], job.size.saturating_sub(on_disk));
+            progress.add_saved(root, saved);
             tally[job.root].0.fetch_add(on_disk, Relaxed);
-            tally[job.root].1.fetch_add(job.size.saturating_sub(on_disk), Relaxed);
+            tally[job.root].1.fetch_add(saved, Relaxed);
         }
+        Ok(Outcome::NotWorthIt) => {
+            skip.lock().unwrap().insert(root, path_key(&job.path), job.size, job.time);
+        }
+        // Never remembered: what's in use or changing now may not be next time, and the rest
+        // takes no time to check again.
+        Ok(Outcome::Skipped(_) | Outcome::Stopped) => {}
+        // Deleted since it was found.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => error(progress, &job.path, &e.to_string()),
+    }
+}
+
+/// A file in the window's list of files in work, for as long as this lives.
+struct Working<'a> {
+    progress: &'a Progress,
+    name: String,
+}
+
+impl<'a> Working<'a> {
+    fn start(progress: &'a Progress, job: &Job) -> Working<'a> {
+        let name = job.path.to_string_lossy().into_owned();
+        progress.in_flight.fetch_add(1, Relaxed);
+        progress.working.lock().unwrap().push(Some((name.clone(), job.size)));
+        Working { progress, name }
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        let mut working = self.progress.working.lock().unwrap();
+        if let Some(i) = working.iter().position(|w| w.as_ref().is_some_and(|(p, _)| *p == self.name)) {
+            working.remove(i);
+        }
+        self.progress.in_flight.fetch_sub(1, Relaxed);
     }
 }
 
@@ -236,57 +340,6 @@ fn error(progress: &Progress, path: &Path, e: &str) {
     let mut list = progress.errors.lock().unwrap();
     if list.len() < MAX_LISTED_ERRORS {
         list.push(format!("{} - {e}", path.display()));
-    }
-}
-
-/// Feeds applesauce's progress into ours: the files in work, errors, and files that didn't shrink.
-/// applesauce wants its callbacks to own what they touch, hence the shared lists.
-#[derive(Clone, Default)]
-struct Reporter {
-    working: Arc<Mutex<Vec<Option<(String, u64)>>>>,
-    errors: Arc<Mutex<Vec<(PathBuf, String)>>>,
-    not_worth_it: Arc<Mutex<HashSet<PathBuf>>>,
-}
-
-struct FileTask {
-    reporter: Reporter,
-    path: PathBuf,
-}
-
-impl SauceProgress for Reporter {
-    type Task = FileTask;
-
-    fn error(&self, path: &Path, message: &str) {
-        self.errors.lock().unwrap().push((path.to_path_buf(), message.to_string()));
-    }
-
-    fn file_skipped(&self, _path: &Path, _why: SkipReason) {}
-
-    fn file_task(&self, path: &Path, size: u64) -> FileTask {
-        self.working.lock().unwrap().push(Some((path.to_string_lossy().into_owned(), size)));
-        FileTask { reporter: self.clone(), path: path.to_path_buf() }
-    }
-}
-
-impl Task for FileTask {
-    fn increment(&self, _amt: u64) {}
-
-    fn error(&self, message: &str) {
-        self.reporter.errors.lock().unwrap().push((self.path.clone(), message.to_string()));
-    }
-
-    fn not_compressible_enough(&self, path: &Path) {
-        self.reporter.not_worth_it.lock().unwrap().insert(path.to_path_buf());
-    }
-}
-
-impl Drop for FileTask {
-    fn drop(&mut self) {
-        let name = self.path.to_string_lossy();
-        let mut working = self.reporter.working.lock().unwrap();
-        if let Some(i) = working.iter().position(|w| w.as_ref().is_some_and(|(p, _)| *p == name)) {
-            working.remove(i);
-        }
     }
 }
 
@@ -308,17 +361,15 @@ const SAMPLE_SIZE: usize = 1 << 20;
 /// APFS compresses a file in independent 64 KB pieces; samples are tested the same way.
 const CHUNK: usize = 64 << 10;
 
-/// What fraction of their size eight 1 MB samples compress to (1.0 = no gain).
-pub fn sample_ratio(path: &Path, len: u64) -> std::io::Result<f64> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
+/// What fraction of their size eight 1 MB samples compress to (1.0 = no gain). Enough for any file
+/// here: they're all smaller than 4 GB.
+fn sample_ratio(file: &File, len: u64) -> std::io::Result<f64> {
     let mut input = vec![0u8; SAMPLE_SIZE];
     let mut output = vec![0u8; CHUNK + 4096];
     let (mut raw, mut packed) = (0usize, 0usize);
     let last = len.saturating_sub(SAMPLE_SIZE as u64);
     for i in 0..SAMPLES {
-        file.seek(SeekFrom::Start(last * i / (SAMPLES - 1)))?;
-        let n = file.read(&mut input)?;
+        let n = file.read_at(&mut input, last * i / (SAMPLES - 1))?;
         for piece in input[..n].chunks(CHUNK) {
             let out = unsafe {
                 compression_encode_buffer(

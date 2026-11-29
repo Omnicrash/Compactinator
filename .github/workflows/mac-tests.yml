@@ -1,0 +1,43 @@
+# Tests only: releases are built and signed locally, never here.
+name: Mac tests
+on:
+  push:
+    branches: [main, 'mac-*']
+    paths: ['src/**', 'Cargo.*', '.github/workflows/mac-tests.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          uname -m; sw_vers -productVersion; cargo --version
+          cargo test --release --no-run --message-format=json > build.json
+          echo "TESTS=$(jq -r 'select(.executable and .profile.test) | .executable' build.json | tail -1)" >> "$GITHUB_ENV"
+      - name: Tests
+        run: '"$TESTS" --nocapture'
+      - name: Tests as admin
+        if: '!cancelled()'
+        run: |
+          sudo env TMPDIR=/private/var/tmp "$TESTS" --nocapture 2>&1 | tee admin.log
+          if grep -q "SKIPPED: not admin" admin.log; then echo "not admin after all"; exit 1; fi
+      - name: The kill test, 100 times
+        if: '!cancelled()'
+        run: for i in $(seq 100); do "$TESTS" --exact mac::replace::tests::a_kill_after_the_swap_loses_nothing > kill.log 2>&1 || { echo "run $i"; cat kill.log; exit 1; }; done; echo "100 passed"
+      - name: Speed
+        if: '!cancelled()'
+        run: '"$TESTS" --ignored --exact --nocapture mac::replace::tests::speed'
+      - name: Nothing left behind
+        if: '!cancelled()'
+        run: |
+          left=$(sudo find "$TMPDIR" /private/var/tmp -maxdepth 1 -name 'compactinator-test-*')
+          echo "left: $left"; [ -z "$left" ]

@@ -1,0 +1,768 @@
+//! Replaces one file with its compressed copy, without ever risking the file.
+//!
+//! Passes run as admin over folders that people own, while apps keep saving files. So:
+//! - Nothing is looked up by path twice. The folder is opened once, refusing links anywhere in its
+//!   path, and everything after that goes through that open folder. Swapping a folder for a link
+//!   can't lead a pass elsewhere.
+//! - Only kinds of files the tests cover are touched (`refuse`).
+//! - The copy is made in a folder only this account can enter, has to match the original in
+//!   everything (`Snapshot`), is on the disk before the swap, and is read back and compared.
+//! - The swap exchanges the two files in one step, so the original still exists afterwards. If it
+//!   changed or came into use in the meantime, it goes back.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs::File;
+use std::io::{self, BufWriter};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use applesauce_core::compressor::Kind;
+use applesauce_core::{BLOCK_SIZE, decmpfs, writer::Writer};
+use resource_fork::ResourceFork;
+
+/// Files this small can't get smaller on disk.
+pub const MIN_SIZE: u64 = 4096;
+/// The format's limit: a compressed file can't be 4 GB or more.
+pub const MAX_SIZE: u64 = u32::MAX as u64;
+const CHECK_EARLY_ABOVE: u64 = 1 << 20;
+/// A copy above this fraction of the file's size isn't worth having.
+const GIVE_UP_ABOVE: f64 = 0.995;
+
+const UF_COMPRESSED: u32 = 0x20;
+const UF_HIDDEN: u32 = 0x8000;
+const SF_DATALESS: u32 = 0x4000_0000;
+
+const O_NOFOLLOW_ANY: c_int = 0x2000_0000;
+const RENAME_SWAP: u32 = 0x2;
+const RENAME_EXCL: u32 = 0x4;
+const ACL_TYPE_EXTENDED: c_int = 0x100;
+const XATTR_SHOWCOMPRESSION: c_int = 0x20;
+const COPYFILE_XATTR: u32 = 1 << 2;
+const PROC_ALL_PIDS: u32 = 1;
+const PROC_LISTPIDSPATH_EXCLUDE_EVTONLY: u32 = 2;
+const ATTR_CMN_CRTIME: u32 = 0x200;
+const ATTR_CMN_MODTIME: u32 = 0x400;
+const ATTR_CMN_ACCTIME: u32 = 0x1000;
+const ATTR_CMN_ADDEDTIME: u32 = 0x1000_0000;
+const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+
+unsafe extern "C" {
+    fn renameatx_np(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: u32) -> c_int;
+    fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+    fn acl_set_fd_np(fd: c_int, acl: *mut c_void, kind: c_int) -> c_int;
+    fn acl_init(count: c_int) -> *mut c_void;
+    fn acl_get_entry(acl: *mut c_void, id: c_int, entry: *mut *mut c_void) -> c_int;
+    fn acl_free(acl: *mut c_void) -> c_int;
+    fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, flags: u32) -> c_int;
+    fn proc_listpidspath(kind: u32, info: u32, path: *const c_char, flags: u32, buf: *mut c_void, size: c_int) -> c_int;
+    fn fsetattrlist(fd: c_int, list: *mut c_void, buf: *mut c_void, size: usize, options: u32) -> c_int;
+    fn fgetattrlist(fd: c_int, list: *mut c_void, buf: *mut c_void, size: usize, options: u32) -> c_int;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    NotAFile,
+    Size,
+    HardLink,
+    /// A flag outside the tested ones: locked, append-only, protected by the system...
+    Flags,
+    /// Setuid, setgid or sticky.
+    SpecialPermissions,
+    Acl,
+    ResourceFork,
+    AlreadyCompressed,
+    CloudOnly,
+    OtherVolume,
+    InUse,
+    /// It changed, or was replaced, while it was being compressed. The newest version stays.
+    Changed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Compressed { on_disk: u64 },
+    NotWorthIt,
+    Skipped(Why),
+    Stopped,
+}
+
+/// Where the tests get to interfere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    BeforeCheck,
+    BeforeSwap,
+    AfterSwap,
+}
+
+fn check(rc: c_int) -> io::Result<c_int> {
+    if rc == -1 { Err(io::Error::last_os_error()) } else { Ok(rc) }
+}
+
+fn cstring(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+fn open_at(dir: RawFd, name: &CStr, flags: c_int, mode: c_int) -> io::Result<File> {
+    let fd = check(unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, mode) })?;
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Opens a folder, refusing a link anywhere in its path.
+fn open_dir(path: &Path) -> io::Result<File> {
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let path = cstring(path.as_os_str().as_bytes())?;
+    open_at(libc::AT_FDCWD, &path, libc::O_RDONLY | libc::O_DIRECTORY | O_NOFOLLOW_ANY, 0)
+}
+
+fn stat(file: &File) -> io::Result<libc::stat> {
+    let mut st = unsafe { std::mem::zeroed() };
+    check(unsafe { libc::fstat(file.as_raw_fd(), &mut st) })?;
+    Ok(st)
+}
+
+/// Which file a name in an open folder stands for right now (device and inode).
+fn id_at(dir: &File, name: &CStr) -> io::Result<(i64, u64)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    check(unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
+    Ok(id(&st))
+}
+
+fn id(st: &libc::stat) -> (i64, u64) {
+    (st.st_dev as i64, st.st_ino)
+}
+
+/// Swaps a file in `dir` with the one in the scratch folder and keeps the folder's date: the swap
+/// changes it, but nothing in the folder changed for the person.
+fn swap_in(scratch: &Scratch, temp: &CStr, dir: &File, name: &CStr) -> io::Result<()> {
+    // One at a time, or a date another swap just changed would be put back.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = stat(dir)?;
+    swap(&scratch.dir, temp, dir, name)?;
+    let _ = set_times(dir, ATTR_CMN_MODTIME, &mut [timespec(folder.st_mtime, folder.st_mtime_nsec)]);
+    Ok(())
+}
+
+fn swap(a_dir: &File, a: &CStr, b_dir: &File, b: &CStr) -> io::Result<()> {
+    check(unsafe { renameatx_np(a_dir.as_raw_fd(), a.as_ptr(), b_dir.as_raw_fd(), b.as_ptr(), RENAME_SWAP) }).map(|_| ())
+}
+
+fn has_acl(file: &File) -> io::Result<bool> {
+    unsafe {
+        let acl = acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED);
+        if acl.is_null() {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ENOENT) { Ok(false) } else { Err(e) };
+        }
+        let mut entry = std::ptr::null_mut();
+        let any = acl_get_entry(acl, 0, &mut entry) == 0;
+        acl_free(acl);
+        Ok(any)
+    }
+}
+
+fn clear_acl(file: &File) -> io::Result<()> {
+    unsafe {
+        let empty = acl_init(1);
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let r = check(acl_set_fd_np(file.as_raw_fd(), empty, ACL_TYPE_EXTENDED));
+        acl_free(empty);
+        r.map(|_| ())
+    }
+}
+
+/// Every extended attribute with its value, sorted by name; the compressed data itself left out.
+fn xattrs(file: &File) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let fd = file.as_raw_fd();
+    let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, XATTR_SHOWCOMPRESSION) };
+    if size < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut names = vec![0u8; size as usize];
+    let size = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len(), XATTR_SHOWCOMPRESSION) };
+    if size < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    names.truncate(size as usize);
+    let mut out = Vec::new();
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        if is_compressed_data(name) {
+            continue;
+        }
+        let c = cstring(name)?;
+        let len = unsafe { libc::fgetxattr(fd, c.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+        if len < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut value = vec![0u8; len as usize];
+        let got = unsafe { libc::fgetxattr(fd, c.as_ptr(), value.as_mut_ptr().cast(), value.len(), 0, 0) };
+        if got != len {
+            return Err(io::Error::other("an extended attribute changed while it was read"));
+        }
+        out.push((name.to_vec(), value));
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn is_compressed_data(name: &[u8]) -> bool {
+    name == decmpfs::XATTR_NAME.to_bytes() || name == RESOURCE_FORK.as_bytes()
+}
+
+fn has_compressed_data(file: &File) -> bool {
+    [decmpfs::XATTR_NAME.to_owned(), CString::new(RESOURCE_FORK).unwrap()].iter().any(|n| unsafe {
+        libc::fgetxattr(file.as_raw_fd(), n.as_ptr(), std::ptr::null_mut(), 0, 0, XATTR_SHOWCOMPRESSION) >= 0
+    })
+}
+
+/// Everything about a file that has to be the same afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    size: i64,
+    owner: (u32, u32),
+    mode: u32,
+    /// Without the "compressed" flag, the one difference there should be.
+    flags: u32,
+    modified: (i64, i64),
+    created: (i64, i64),
+    acl: bool,
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Snapshot {
+    fn of(file: &File) -> io::Result<Snapshot> {
+        let st = stat(file)?;
+        Ok(Snapshot {
+            size: st.st_size,
+            owner: (st.st_uid, st.st_gid),
+            mode: st.st_mode as u32,
+            flags: st.st_flags & !UF_COMPRESSED,
+            modified: (st.st_mtime, st.st_mtime_nsec),
+            created: (st.st_birthtime, st.st_birthtime_nsec),
+            acl: has_acl(file)?,
+            xattrs: xattrs(file)?,
+        })
+    }
+}
+
+/// Only what the tests cover gets compressed; anything else is left alone.
+fn refuse(st: &libc::stat, volume: i64) -> Option<Why> {
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        Some(Why::NotAFile)
+    } else if st.st_flags & SF_DATALESS != 0 {
+        Some(Why::CloudOnly)
+    } else if st.st_flags & UF_COMPRESSED != 0 {
+        Some(Why::AlreadyCompressed)
+    } else if st.st_flags & !UF_HIDDEN != 0 {
+        Some(Why::Flags)
+    } else if st.st_mode as u32 & 0o7000 != 0 {
+        Some(Why::SpecialPermissions)
+    } else if st.st_nlink != 1 {
+        Some(Why::HardLink)
+    } else if st.st_size as u64 <= MIN_SIZE || st.st_size as u64 >= MAX_SIZE {
+        Some(Why::Size)
+    } else if st.st_dev as i64 != volume {
+        Some(Why::OtherVolume)
+    } else {
+        None
+    }
+}
+
+/// Whether another program has the file open or loaded (a running app or library counts). As admin
+/// this sees every program. Fails rather than guesses.
+fn in_use(file: &File) -> io::Result<bool> {
+    let mut path = [0 as c_char; libc::PATH_MAX as usize];
+    check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) })?;
+    let mut pids = vec![0i32; 4096];
+    let size = (pids.len() * size_of::<i32>()) as c_int;
+    let got = check(unsafe {
+        proc_listpidspath(PROC_ALL_PIDS, 0, path.as_ptr(), PROC_LISTPIDSPATH_EXCLUDE_EVTONLY, pids.as_mut_ptr().cast(), size)
+    })?;
+    let me = std::process::id() as i32;
+    Ok(pids[..got as usize / size_of::<i32>()].iter().any(|&p| p != 0 && p != me))
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct AttrList {
+    count: u16,
+    reserved: u16,
+    common: u32,
+    rest: [u32; 4],
+}
+
+impl AttrList {
+    fn common(common: u32) -> AttrList {
+        AttrList { count: 5, common, ..Default::default() }
+    }
+}
+
+fn set_times(file: &File, common: u32, times: &mut [libc::timespec]) -> io::Result<()> {
+    let mut list = AttrList::common(common);
+    let r = unsafe {
+        fsetattrlist(file.as_raw_fd(), (&raw mut list).cast(), times.as_mut_ptr().cast(), size_of_val(times), 0)
+    };
+    check(r).map(|_| ())
+}
+
+#[repr(C, packed(4))]
+struct AddedTime {
+    len: u32,
+    time: libc::timespec,
+}
+
+/// When the file was added to its folder; the Finder sorts Downloads by it.
+fn added_time(file: &File) -> Option<libc::timespec> {
+    let mut list = AttrList::common(ATTR_CMN_ADDEDTIME);
+    let mut buf: AddedTime = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        fgetattrlist(file.as_raw_fd(), (&raw mut list).cast(), (&raw mut buf).cast(), size_of::<AddedTime>(), 0)
+    };
+    (r == 0 && buf.len as usize == size_of::<AddedTime>()).then_some(buf.time)
+}
+
+fn timespec(sec: i64, nsec: i64) -> libc::timespec {
+    libc::timespec { tv_sec: sec, tv_nsec: nsec }
+}
+
+/// A copy that was only just created, always empty.
+const NEW: &str = "new-";
+/// A copy, with its own inode in its name (`tmp-<inode>-<number>`). After the swap the original is
+/// under this name, with another inode: that's how `clear` tells them apart.
+const TEMP: &str = "tmp-";
+/// A file both sides changed at once, so neither is thrown away. Never cleaned up.
+const KEPT: &str = "kept-";
+
+/// The folder copies are made in: on the same volume as the files, and only this account can enter
+/// it. Copies can't be tampered with there, and don't pick up access rules from their folder.
+pub struct Scratch {
+    dir: File,
+    volume: i64,
+}
+
+impl Scratch {
+    /// Opens or creates `name` in `parent`. Refuses one that's a link, someone else's or open to
+    /// others.
+    pub fn open(parent: &Path, name: &str) -> io::Result<Scratch> {
+        let parent = open_dir(parent)?;
+        let name = cstring(name.as_bytes())?;
+        if let Err(e) = check(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) })
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        let dir = open_at(parent.as_raw_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0)?;
+        let st = stat(&dir)?;
+        if st.st_uid != unsafe { libc::geteuid() } || st.st_mode as u32 & 0o077 != 0 {
+            return Err(io::Error::other("the folder for temporary copies isn't private"));
+        }
+        if has_acl(&dir)? {
+            clear_acl(&dir)?;
+        }
+        Ok(Scratch { volume: st.st_dev as i64, dir })
+    }
+
+    pub fn volume(&self) -> i64 {
+        self.volume
+    }
+
+    /// Removes copies a killed pass left behind. A pass killed right after a swap leaves a file
+    /// that isn't a copy: that may be the newest version, so it's put aside. Returns how many were.
+    /// Only while holding the pass lock.
+    pub fn clear(&self) -> io::Result<usize> {
+        let mut put_aside = 0;
+        for name in self.entries()? {
+            let text = name.to_string_lossy();
+            let ours = if let Some(rest) = text.strip_prefix(TEMP) {
+                let inode = rest.split('-').next().and_then(|n| n.parse().ok());
+                inode == Some(id_at(&self.dir, &name)?.1)
+            } else if text.starts_with(NEW) {
+                true
+            } else {
+                continue;
+            };
+            if ours {
+                check(unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) })?;
+            } else {
+                self.put_aside(&name)?;
+                put_aside += 1;
+            }
+        }
+        Ok(put_aside)
+    }
+
+    /// Renames it to something `clear` never touches, without replacing anything.
+    fn put_aside(&self, name: &CStr) -> io::Result<String> {
+        let dir = self.dir.as_raw_fd();
+        let base = name.to_string_lossy().replacen(TEMP, KEPT, 1);
+        for n in 0..1000 {
+            let kept = if n == 0 { base.clone() } else { format!("{base}-{n}") };
+            let to = cstring(kept.as_bytes())?;
+            match check(unsafe { renameatx_np(dir, name.as_ptr(), dir, to.as_ptr(), RENAME_EXCL) }) {
+                Ok(_) => return Ok(kept),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
+    fn entries(&self) -> io::Result<Vec<CString>> {
+        let fd = open_at(self.dir.as_raw_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        let mut out = Vec::new();
+        unsafe {
+            let d = libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(fd));
+            if d.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            loop {
+                let e = libc::readdir(d);
+                if e.is_null() {
+                    break;
+                }
+                let name = CStr::from_ptr((*e).d_name.as_ptr());
+                if name != c"." && name != c".." {
+                    out.push(name.to_owned());
+                }
+            }
+            libc::closedir(d);
+        }
+        Ok(out)
+    }
+
+    /// Whether this volume can exchange two files in one step.
+    pub fn can_swap(&self) -> io::Result<()> {
+        let (a, b) = (self.temp()?, self.temp()?);
+        swap(&self.dir, &a.name, &self.dir, &b.name)
+    }
+
+    fn temp(&self) -> io::Result<Temp<'_>> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
+        let dir = self.dir.as_raw_fd();
+        let new = cstring(format!("{NEW}{number}").as_bytes())?;
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+        let mut temp = Temp { scratch: self, file: open_at(dir, &new, flags, 0o600)?, name: new, keep: false };
+        let name = cstring(format!("{TEMP}{}-{number}", stat(&temp.file)?.st_ino).as_bytes())?;
+        check(unsafe { renameatx_np(dir, temp.name.as_ptr(), dir, name.as_ptr(), RENAME_EXCL) })?;
+        temp.name = name;
+        Ok(temp)
+    }
+}
+
+/// A name in the scratch folder: first the copy, and after the swap the original. Whatever is
+/// there goes away with this, unless it's kept.
+struct Temp<'a> {
+    scratch: &'a Scratch,
+    name: CString,
+    /// The compressed copy, wherever it is.
+    file: File,
+    keep: bool,
+}
+
+impl Temp<'_> {
+    /// Neither version can be thrown away: puts the one here aside for good.
+    fn keep(&mut self, original: &Path) -> io::Error {
+        self.keep = true;
+        match self.scratch.put_aside(&self.name) {
+            Ok(kept) => io::Error::other(format!("{} changed twice at once; the other version was kept as {kept}", original.display())),
+            Err(e) => io::Error::other(format!("{} changed twice at once; the other version is still {} ({e})", original.display(), self.name.to_string_lossy())),
+        }
+    }
+}
+
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            unsafe { libc::unlinkat(self.scratch.dir.as_raw_fd(), self.name.as_ptr(), 0) };
+        }
+    }
+}
+
+/// Compresses the file at `path`. `worth_it` gets the open file and its size and decides whether
+/// to try; `stop` is asked before every block. On any error or doubt the file stays as it was.
+pub fn compress(
+    path: &Path,
+    scratch: &Scratch,
+    worth_it: &dyn Fn(&File, u64) -> io::Result<bool>,
+    stop: &dyn Fn() -> bool,
+    hook: &dyn Fn(Step),
+) -> io::Result<Outcome> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let dir = open_dir(parent)?;
+    let name = cstring(name.as_bytes())?;
+    // Non-blocking: opening a pipe would wait forever.
+    let file = match open_at(dir.as_raw_fd(), &name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Outcome::Skipped(Why::NotAFile)),
+        other => other?,
+    };
+    let first = stat(&file)?;
+    if let Some(why) = refuse(&first, scratch.volume) {
+        return Ok(Outcome::Skipped(why));
+    }
+    if has_compressed_data(&file) {
+        return Ok(Outcome::Skipped(Why::ResourceFork));
+    }
+    let before = Snapshot::of(&file)?;
+    if before.acl {
+        return Ok(Outcome::Skipped(Why::Acl));
+    }
+    let size = first.st_size as u64;
+    // This check takes longer than compressing a small file. It's always done around the swap;
+    // here it only saves the work.
+    if size > CHECK_EARLY_ABOVE && in_use(&file)? {
+        return Ok(Outcome::Skipped(Why::InUse));
+    }
+    let added = added_time(&file);
+    if !worth_it(&file, size)? {
+        return Ok(Outcome::NotWorthIt);
+    }
+
+    // The copy, with everything but its place.
+    let mut temp = scratch.temp()?;
+    check(unsafe { fcopyfile(file.as_raw_fd(), temp.file.as_raw_fd(), std::ptr::null_mut(), COPYFILE_XATTR) })?;
+    match write_compressed(&file, &temp.file, size, stop)? {
+        Written::Done => {}
+        Written::NotWorthIt => return Ok(Outcome::NotWorthIt),
+        Written::Short => return Ok(Outcome::Skipped(Why::Changed)),
+        Written::Stopped => return Ok(Outcome::Stopped),
+    }
+    let fd = temp.file.as_raw_fd();
+    check(unsafe { libc::fchown(fd, first.st_uid, first.st_gid) })?;
+    check(unsafe { libc::fchmod(fd, first.st_mode & 0o777) })?;
+    check(unsafe { libc::fchflags(fd, first.st_flags | UF_COMPRESSED) })?;
+    let copy = stat(&temp.file)?;
+    if copy.st_flags & UF_COMPRESSED == 0 {
+        return Err(io::Error::other("macOS didn't accept the compressed copy"));
+    }
+    if copy.st_blocks >= first.st_blocks {
+        return Ok(Outcome::NotWorthIt);
+    }
+
+    // Read back from the disk, not from memory, and compared with the original.
+    check(unsafe { libc::fsync(fd) })?;
+    match same_contents(&file, &open_at(scratch.dir.as_raw_fd(), &temp.name, libc::O_RDONLY | libc::O_NOFOLLOW, 0)?, size, stop)? {
+        Some(true) => {}
+        Some(false) if same_file(&file, &first)? => return Err(io::Error::other("the compressed copy read back differently")),
+        Some(false) => return Ok(Outcome::Skipped(Why::Changed)),
+        None => return Ok(Outcome::Stopped),
+    }
+    set_times(
+        &temp.file,
+        ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME,
+        &mut [
+            timespec(first.st_birthtime, first.st_birthtime_nsec),
+            timespec(first.st_mtime, first.st_mtime_nsec),
+            timespec(first.st_atime, first.st_atime_nsec),
+        ],
+    )?;
+    let after = Snapshot::of(&temp.file)?;
+    if after != before {
+        return Err(io::Error::other(format!("the copy didn't keep everything ({})", difference(&before, &after))));
+    }
+    // Asks the drive itself to write everything out; a plain fsync on a Mac doesn't.
+    check(unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) })?;
+
+    // The name has to still stand for the very file that was copied, untouched and unused.
+    hook(Step::BeforeCheck);
+    if !same_file(&file, &first)? || id_at(&dir, &name).ok() != Some(id(&first)) {
+        return Ok(Outcome::Skipped(Why::Changed));
+    }
+    if in_use(&file)? {
+        return Ok(Outcome::Skipped(Why::InUse));
+    }
+    hook(Step::BeforeSwap);
+    match swap_in(scratch, &temp.name, &dir, &name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Skipped(Why::Changed)),
+        other => other?,
+    }
+    hook(Step::AfterSwap);
+
+    // The original is safe in the scratch folder now. It's only thrown away when it really is the
+    // file that was copied, unchanged, with no program holding on to it.
+    let why = match still_original(&file, &first, &before, scratch, &temp.name) {
+        Ok(None) => {
+            // Set by the swap, so it can only go back now. No other date is touched here: the file
+            // may have been saved again already.
+            if let Some(t) = added {
+                let _ = set_times(&temp.file, ATTR_CMN_ADDEDTIME, &mut [t]);
+            }
+            return Ok(Outcome::Compressed { on_disk: copy.st_blocks as u64 * 512 });
+        }
+        Ok(Some(why)) => Ok(Outcome::Skipped(why)),
+        Err(e) => Err(e),
+    };
+    put_back(&mut temp, &copy, &before, &dir, &name, path)?;
+    why
+}
+
+fn still_original(
+    file: &File,
+    first: &libc::stat,
+    before: &Snapshot,
+    scratch: &Scratch,
+    name: &CStr,
+) -> io::Result<Option<Why>> {
+    if id_at(&scratch.dir, name)? != id(first) || stat(file)?.st_nlink != 1 || Snapshot::of(file)? != *before {
+        return Ok(Some(Why::Changed));
+    }
+    Ok(in_use(file)?.then_some(Why::InUse))
+}
+
+/// Undoes the swap. Other programs can save at any moment, so after each exchange it looks at what
+/// came out: the newest version ends up in the folder, and only our own untouched copy or an older
+/// version is thrown away.
+fn put_back(
+    temp: &mut Temp,
+    copy: &libc::stat,
+    before: &Snapshot,
+    dir: &File,
+    name: &CStr,
+    path: &Path,
+) -> io::Result<()> {
+    let ours = id(copy);
+    let untouched = |t: &Temp| -> io::Result<bool> {
+        let s = Snapshot::of(&t.file)?;
+        Ok(s.size == before.size && s.modified == before.modified)
+    };
+    let scratch = temp.scratch;
+    match id_at(dir, name) {
+        Ok(now) if now == ours => {}
+        // Saved again or deleted after the swap: that's the newest, but what's here may have been
+        // changed as well.
+        Ok(_) | Err(_) => return Err(temp.keep(path)),
+    }
+    if !untouched(temp)? {
+        return Err(temp.keep(path));
+    }
+    if let Err(e) = swap_in(scratch, &temp.name, dir, name) {
+        let kept = temp.keep(path);
+        return Err(io::Error::other(format!("{kept} ({e})")));
+    }
+    if id_at(&scratch.dir, &temp.name)? == ours {
+        return if untouched(temp)? { Ok(()) } else { Err(temp.keep(path)) };
+    }
+    // Someone saved a new file in that instant, and the exchange took it out: it goes back in.
+    // Whatever comes out this time is kept.
+    let _ = swap(&scratch.dir, &temp.name, dir, name);
+    Err(temp.keep(path))
+}
+
+/// Untouched since `first`: the change time moves with any write, rename or attribute change.
+fn same_file(file: &File, first: &libc::stat) -> io::Result<bool> {
+    let now = stat(file)?;
+    Ok(id(&now) == id(first)
+        && now.st_size == first.st_size
+        && (now.st_mtime, now.st_mtime_nsec) == (first.st_mtime, first.st_mtime_nsec)
+        && (now.st_ctime, now.st_ctime_nsec) == (first.st_ctime, first.st_ctime_nsec)
+        && now.st_nlink == 1)
+}
+
+fn difference(a: &Snapshot, b: &Snapshot) -> String {
+    let mut out: Vec<String> = [
+        ("size", a.size != b.size),
+        ("owner", a.owner != b.owner),
+        ("permissions", a.mode != b.mode),
+        ("flags", a.flags != b.flags),
+        ("modified date", a.modified != b.modified),
+        ("created date", a.created != b.created),
+        ("access rules", a.acl != b.acl),
+    ]
+    .iter()
+    .filter(|(_, differs)| *differs)
+    .map(|(n, _)| n.to_string())
+    .collect();
+    for (name, _) in a.xattrs.iter().filter(|x| !b.xattrs.contains(x)).chain(b.xattrs.iter().filter(|x| !a.xattrs.contains(x))) {
+        let name = String::from_utf8_lossy(name).into_owned();
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out.join(", ")
+}
+
+enum Written {
+    Done,
+    NotWorthIt,
+    /// The file is shorter than it was.
+    Short,
+    Stopped,
+}
+
+fn write_compressed(from: &File, to: &File, size: u64, stop: &dyn Fn() -> bool) -> io::Result<Written> {
+    let mut compressor = Kind::Lzfse.compressor().ok_or_else(|| io::Error::other("no LZFSE"))?;
+    let mut writer = Writer::new(Kind::Lzfse, size, || BufWriter::new(ResourceFork::new(to)))?;
+    let mut input = vec![0u8; BLOCK_SIZE];
+    let mut output = vec![0u8; BLOCK_SIZE + 1024];
+    let limit = (size as f64 * GIVE_UP_ABOVE) as u64;
+    let (mut at, mut total) = (0u64, 0u64);
+    while at < size {
+        if stop() {
+            return Ok(Written::Stopped);
+        }
+        let n = (size - at).min(BLOCK_SIZE as u64) as usize;
+        match from.read_exact_at(&mut input[..n], at) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Written::Short),
+            other => other?,
+        }
+        let packed = compressor.compress(&mut output, &input[..n], 0)?;
+        total += packed as u64;
+        if total > limit {
+            return Ok(Written::NotWorthIt);
+        }
+        writer.add_block(&output[..packed])?;
+        at += n as u64;
+    }
+    let mut value = Vec::with_capacity(decmpfs::MAX_XATTR_SIZE);
+    writer.finish_decmpfs_data(&mut value)?;
+    check(unsafe {
+        libc::fsetxattr(
+            to.as_raw_fd(),
+            decmpfs::XATTR_NAME.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            XATTR_SHOWCOMPRESSION,
+        )
+    })?;
+    Ok(Written::Done)
+}
+
+/// `None` when stopped.
+fn same_contents(a: &File, b: &File, size: u64, stop: &dyn Fn() -> bool) -> io::Result<Option<bool>> {
+    check(unsafe { libc::fcntl(b.as_raw_fd(), libc::F_NOCACHE, 1) })?;
+    let mut left = vec![0u8; 1 << 20];
+    let mut right = vec![0u8; 1 << 20];
+    let mut at = 0u64;
+    while at < size {
+        if stop() {
+            return Ok(None);
+        }
+        let n = (size - at).min(left.len() as u64) as usize;
+        b.read_exact_at(&mut right[..n], at)?;
+        match a.read_exact_at(&mut left[..n], at) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(Some(false)),
+            other => other?,
+        }
+        if left[..n] != right[..n] {
+            return Ok(Some(false));
+        }
+        at += n as u64;
+    }
+    // Neither may go on past the end.
+    Ok(Some(a.read_at(&mut left[..1], size)? == 0 && b.read_at(&mut right[..1], size)? == 0))
+}
+
+#[cfg(test)]
+#[path = "replace_tests.rs"]
+mod tests;

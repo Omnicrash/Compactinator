@@ -19,5 +19,6 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_F
 
 # GPL-3.0: only in the Mac build, which as a whole is then GPL-3.0 (see README).
 [target.'cfg(target_os = "macos")'.dependencies]
-applesauce = "0.8"
+applesauce-core = { version = "0.4.14", default-features = false, features = ["lzfse"] }
+resource-fork = "0.3.10"
 libc = "0.2"
