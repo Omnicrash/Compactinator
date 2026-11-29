@@ -185,6 +185,64 @@ fn leaves_untested_kinds_alone() {
     s.assert_untouched(&p, Why::AlreadyCompressed);
 }
 
+/// Another program keeps adding, resizing and removing an attribute: never an error, and the last
+/// one is always there.
+#[test]
+fn survives_changing_attributes() {
+    let s = Sandbox::new("attributes");
+    let p = s.file("f");
+    let script = r#"for i in $(seq 60); do xattr -w com.example.a "$i" "$0"; xattr -w com.example.a "longer value $i" "$0"; xattr -d com.example.a "$0"; done; xattr -w com.example.a last "$0""#;
+    let mut child = Command::new("/bin/sh").args(["-c", script]).arg(&p).spawn().unwrap();
+    let mut results = Vec::new();
+    while child.try_wait().unwrap().is_none() {
+        let r = s.compress(&p);
+        assert!(r.is_ok(), "{r:?}");
+        results.push(r.unwrap());
+        // Compressed: nothing left to do.
+        if compressed(&p) {
+            break;
+        }
+    }
+    let status = child.wait().unwrap();
+    println!("ATTRIBUTES: {results:?}");
+    let last = xattrs(&File::open(&p).unwrap()).unwrap();
+    assert!(status.success());
+    assert!(last.contains(&(b"com.example.a".to_vec(), b"last".to_vec())), "{last:?}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), text("original"));
+    assert!(s.left_behind().is_empty());
+
+    // Straight at the reading, where the two meet far more often.
+    let open = File::open(&p).unwrap();
+    let mut child = Command::new("/bin/sh").args(["-c", script]).arg(&p).spawn().unwrap();
+    while child.try_wait().unwrap().is_none() {
+        xattrs(&open).unwrap();
+    }
+}
+
+/// macOS rewrites some download markers when they're copied. Whichever it does with these, a file
+/// is either left alone or keeps its marker exactly.
+#[test]
+fn download_markers_stay_exactly_the_same() {
+    let s = Sandbox::new("marker");
+    for (i, agent) in ["Safari", "Some App", "Some\\x20App", "com.example.app", "", "A;B"].iter().enumerate() {
+        let p = s.file(&format!("f{i}"));
+        let value = format!("0081;65a1b2c3;{agent};");
+        if !run("/usr/bin/xattr", &["-w", "com.apple.quarantine", &value], &p) {
+            continue;
+        }
+        let before = xattrs(&File::open(&p).unwrap()).unwrap();
+        let inode = std::fs::metadata(&p).unwrap().ino();
+        match s.compress(&p).unwrap() {
+            Outcome::Compressed { .. } => {}
+            Outcome::Skipped(Why::Attributes) => assert_eq!(std::fs::metadata(&p).unwrap().ino(), inode),
+            other => panic!("{agent:?}: {other:?}"),
+        }
+        println!("MARKER: {agent:?} compressed: {}", compressed(&p));
+        assert_eq!(xattrs(&File::open(&p).unwrap()).unwrap(), before, "{agent:?}");
+        assert!(s.left_behind().is_empty());
+    }
+}
+
 #[test]
 fn leaves_what_does_not_shrink() {
     let s = Sandbox::new("noise");

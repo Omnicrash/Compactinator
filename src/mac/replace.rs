@@ -74,6 +74,8 @@ pub enum Why {
     /// Setuid, setgid or sticky.
     SpecialPermissions,
     Acl,
+    /// An extended attribute that macOS changes when it's copied, such as some download markers.
+    Attributes,
     ResourceFork,
     AlreadyCompressed,
     CloudOnly,
@@ -187,7 +189,18 @@ fn clear_acl(file: &File) -> io::Result<()> {
 }
 
 /// Every extended attribute with its value, sorted by name; the compressed data itself left out.
+/// Other programs can change them between listing and reading: then it starts over.
 fn xattrs(file: &File) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    for _ in 0..20 {
+        match read_xattrs(file) {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOATTR | libc::ERANGE)) => {}
+            other => return other,
+        }
+    }
+    read_xattrs(file)
+}
+
+fn read_xattrs(file: &File) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let fd = file.as_raw_fd();
     let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, XATTR_SHOWCOMPRESSION) };
     if size < 0 {
@@ -211,8 +224,11 @@ fn xattrs(file: &File) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         }
         let mut value = vec![0u8; len as usize];
         let got = unsafe { libc::fgetxattr(fd, c.as_ptr(), value.as_mut_ptr().cast(), value.len(), 0, 0) };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
         if got != len {
-            return Err(io::Error::other("an extended attribute changed while it was read"));
+            return Err(io::Error::from_raw_os_error(libc::ERANGE));
         }
         out.push((name.to_vec(), value));
     }
@@ -620,6 +636,9 @@ pub fn compress(
     // The copy, with everything but its place.
     let mut temp = scratch.temp()?;
     check(unsafe { fcopyfile(file.as_raw_fd(), temp.file.as_raw_fd(), std::ptr::null_mut(), COPYFILE_XATTR) })?;
+    if xattrs(&temp.file)? != before.xattrs {
+        return Ok(Outcome::Skipped(if same_file(&file, &first)? { Why::Attributes } else { Why::Changed }));
+    }
     match write_compressed(&file, &temp.file, size, stop)? {
         Written::Done => {}
         Written::NotWorthIt => return Ok(Outcome::NotWorthIt),

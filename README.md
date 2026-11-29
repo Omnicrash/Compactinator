@@ -31,7 +31,7 @@ already compressed with a weaker method are compressed again with the stronger o
 
 On a Mac it also skips locked files, files with access control lists, special flags or
 special permissions (setuid, setgid, sticky), files with more than one name (hard links) or a resource
-fork, databases in use, and files of 4 GB or more. A drive where it can't make a private folder
+fork, files with attributes macOS can't copy exactly, databases in use, and files of 4 GB or more. A drive where it can't make a private folder
 for its copies, or swap two files in one step, is skipped with an error.
 
 ## If the computer crashes
