@@ -185,8 +185,15 @@ pub fn uncompress(path: &Path, ntfs: bool) -> std::io::Result<()> {
     } else {
         unsafe { DeviceIoControl(handle, FSCTL_DELETE_EXTERNAL_BACKING, None, 0, None, 0, None, None) }
     };
-    r.map_err(io_error)
+    match r.map_err(io_error) {
+        // Opening a WOF file for writing already took it back to plain: nothing left to remove.
+        Err(e) if !ntfs && e.raw_os_error() == Some(NOT_EXTERNALLY_BACKED) => Ok(()),
+        other => other,
+    }
 }
+
+/// ERROR_OBJECT_NOT_EXTERNALLY_BACKED
+const NOT_EXTERNALLY_BACKED: i32 = 342;
 
 /// WOF's number for LZX.
 pub const LZX: u32 = 1;
