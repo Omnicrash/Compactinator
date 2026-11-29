@@ -563,7 +563,7 @@ impl App {
                     changed = true;
                 }
                 badge(ui, &d.badge);
-                let name = if d.system { "System".to_string() } else if d.label.is_empty() { "Local disk".into() } else { d.label.clone() };
+                let name = if d.label.is_empty() { "Local disk" } else { &d.label };
                 ui.label(RichText::new(name).font(bold(16.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("{} free of {}", format_size(d.free), format_size(d.size))).color(pal().weak));
