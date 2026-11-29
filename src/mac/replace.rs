@@ -628,14 +628,14 @@ pub fn compress(
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    let dir = open_dir(parent)?;
+    let dir = copying("opening the folder", open_dir(parent))?;
     let name = cstring(name.as_bytes())?;
     // Non-blocking: opening a pipe would wait forever.
     let file = match open_at(dir.as_raw_fd(), &name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0) {
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Outcome::Skipped(Why::NotAFile)),
-        other => other?,
+        other => copying("opening the file", other)?,
     };
-    let first = stat(&file)?;
+    let first = copying("reading the file's status", stat(&file))?;
     if let Some(why) = refuse(&first, scratch.volume) {
         return Ok(Outcome::Skipped(why));
     }
@@ -674,7 +674,7 @@ fn replace(
     let size = first.st_size as u64;
     // This check takes longer than compressing a small file. It's always done around the swap;
     // here it only saves the work.
-    if size > CHECK_EARLY_ABOVE && in_use(file)? {
+    if size > CHECK_EARLY_ABOVE && copying("checking for use", in_use(file))? {
         return Ok(Outcome::Skipped(Why::InUse));
     }
     let added = added_time(file);
@@ -683,7 +683,7 @@ fn replace(
     }
 
     // The copy, with everything but its place.
-    let mut temp = scratch.temp()?;
+    let mut temp = copying("making the copy", scratch.temp())?;
     // Reads the original and writes the copy, so it isn't taken for either.
     copying("copying the attributes", check(unsafe {
         fcopyfile(file.as_raw_fd(), temp.file.as_raw_fd(), std::ptr::null_mut(), COPYFILE_XATTR)
@@ -701,7 +701,7 @@ fn replace(
     copying("setting the copy's owner", check(unsafe { libc::fchown(fd, first.st_uid, first.st_gid) }))?;
     copying("setting the copy's permissions", check(unsafe { libc::fchmod(fd, first.st_mode & 0o777) }))?;
     copying("setting the copy's flags", check(unsafe { libc::fchflags(fd, first.st_flags | UF_COMPRESSED) }))?;
-    let copy = stat(&temp.file)?;
+    let copy = copying("reading the copy's status", stat(&temp.file))?;
     if copy.st_flags & UF_COMPRESSED == 0 {
         return Err(io::Error::other("macOS didn't accept the compressed copy"));
     }
@@ -747,14 +747,14 @@ fn replace(
     let in_place = || -> io::Result<bool> {
         Ok(same_file(file, first)? && id_at(dir, name).ok() == Some(id(first)))
     };
-    if !in_place()? {
+    if !copying("checking the place", in_place())? {
         return Ok(Outcome::Skipped(Why::Changed));
     }
-    if in_use(file)? {
+    if copying("checking for use", in_use(file))? {
         return Ok(Outcome::Skipped(Why::InUse));
     }
     hook(Step::BeforeLastLook);
-    if !in_place()? {
+    if !copying("checking the place", in_place())? {
         return Ok(Outcome::Skipped(Why::Changed));
     }
     hook(Step::BeforeSwap);
