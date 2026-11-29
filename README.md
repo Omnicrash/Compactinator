@@ -39,10 +39,10 @@ for its copies, or swap two files in one step, is skipped with an error.
 On a Mac, each file is compressed into a copy. The copy is compared with the original, written to
 the drive, and only then swapped in. If a pass is interrupted, the next one removes leftover
 copies. A leftover that could be your only version of a file is kept, and the pass lists the
-folder as an error. This is tested by stopping the app partway, not by cutting the power.
+folder as an error.
 
 On Windows, files are compressed in place by Windows. This hasn't been tested with a crash or a
-power cut either. Keep backups of files you can't replace.
+power cut. Keep backups of files you can't replace.
 
 ## Updates
 
