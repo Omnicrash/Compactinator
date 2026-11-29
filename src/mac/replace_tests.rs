@@ -967,3 +967,43 @@ fn speed() {
     }
     println!("SPEED: {:?} per file, of which a full sync is about {:?}", all / 300, sync / 100);
 }
+
+/// Run by hand as admin (`macos/admin-test.sh`), on folders made for it: the real place for copies,
+/// in the Applications folder and in someone's Documents. Doesn't touch any settings or results.
+#[test]
+#[ignore]
+fn admin_session() {
+    let Some(roots) = std::env::var_os("COMPACTINATOR_ADMIN_TEST") else { return };
+    assert_eq!(unsafe { libc::geteuid() }, 0, "not admin");
+    let _lock = crate::mac::priority::PassLock::try_take().expect("a pass is running");
+    crate::mac::pass::never_download();
+    let scratch = Scratch::open(&crate::mac::state_dir(), "copies").unwrap();
+    scratch.can_swap().unwrap();
+    assert!(scratch.entries().unwrap().is_empty(), "the folder for copies isn't empty");
+    let mut failed = 0;
+    for root in std::env::split_paths(&roots) {
+        assert!(root.to_string_lossy().contains("CompactinatorAdminTest"), "{root:?} isn't a test folder");
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let meta = e.metadata().unwrap();
+                if meta.is_dir() {
+                    stack.push(e.path());
+                } else if meta.is_file() {
+                    let open = File::open(e.path()).unwrap();
+                    let before = (Snapshot::of(&open).unwrap(), std::fs::read(e.path()).unwrap());
+                    drop(open);
+                    let r = compress(&e.path(), &scratch, &|_, _| Ok(true), &|| false, &|_| {});
+                    let open = File::open(e.path()).unwrap();
+                    let same = (Snapshot::of(&open).unwrap(), std::fs::read(e.path()).unwrap()) == before;
+                    let (uid, gid) = (meta.uid(), meta.gid());
+                    println!("ADMIN: {} {uid}:{gid} same: {same} {r:?}", e.path().display());
+                    failed += (!same || r.is_err()) as usize;
+                }
+            }
+        }
+    }
+    println!("ADMIN: left behind {:?}", scratch.entries().unwrap());
+    println!("ADMIN: failed {failed}");
+    assert!(failed == 0 && scratch.entries().unwrap().is_empty());
+}

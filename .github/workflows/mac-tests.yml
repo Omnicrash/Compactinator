@@ -3,7 +3,7 @@ name: Mac tests
 on:
   push:
     branches: [main, 'mac-*']
-    paths: ['src/**', 'Cargo.*', '.github/workflows/mac-tests.yml']
+    paths: ['src/**', 'Cargo.*', 'macos/admin-test.sh', '.github/workflows/mac-tests.yml']
 permissions:
   contents: read
 jobs:
@@ -31,6 +31,13 @@ jobs:
           set -o pipefail
           sudo env TMPDIR=/private/var/tmp "$TESTS" --nocapture 2>&1 | tee admin.log
           if grep -q "SKIPPED: not admin" admin.log; then echo "not admin after all"; exit 1; fi
+      - name: The admin test script
+        if: '!cancelled()'
+        run: |
+          sudo bash macos/admin-test.sh "$TESTS" "$USER" 2>&1 | tee session.log
+          [ "$(grep -c 'ADMIN: failed 0$' session.log)" = 2 ]
+          [ "$(grep -c 'app signature still valid' session.log)" = 2 ]
+          [ ! -e /Applications/CompactinatorAdminTest.app ] && [ ! -e ~/Documents/CompactinatorAdminTest ]
       - name: The kill tests, 50 times
         if: '!cancelled()'
         run: for i in $(seq 50); do "$TESTS" a_kill_ > kill.log 2>&1 || { echo "run $i"; cat kill.log; exit 1; }; done; grep '^test result' kill.log; echo "50 passed"
