@@ -21,6 +21,9 @@ use store::{Config, LastRun, SkipList};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "update-test")]
+    return update::test_main(&args);
+    #[cfg(not(feature = "update-test"))]
     match args.first().map(String::as_str) {
         Some("--weekly") => weekly(),
         Some("--pass") => std::process::exit(pass_folders(&args[1..])),

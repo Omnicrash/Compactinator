@@ -30,7 +30,7 @@ ssh "$MAC" 'cd ~/Compactinator && bash macos/bundle.sh && cd target/mac && rm -f
 scp -q "$MAC:Compactinator/target/mac/Compactinator-mac.zip" dist/
 
 for f in dist/Compactinator.exe dist/Compactinator-mac.zip; do
-    openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$f" -out "$f.sig"
+    ./sign.sh "$KEY" "$VERSION" "$f"
 done
 
 git commit -qam "Release $VERSION"

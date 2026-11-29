@@ -17,7 +17,7 @@ pub fn installed_exe() -> PathBuf {
 }
 
 fn schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).output()
+    Command::new(super::system_folder().join("schtasks.exe")).args(args).creation_flags(CREATE_NO_WINDOW).output()
 }
 
 pub fn is_installed() -> bool {

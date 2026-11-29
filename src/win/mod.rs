@@ -79,6 +79,14 @@ pub fn is_cloud_only(meta: &std::fs::Metadata) -> bool {
 
 /// Replaces the running exe with the release: a running exe can be renamed but not overwritten, so
 /// the old one moves aside and is deleted at the next start. Then the new one starts.
+/// Windows' own programs, asked from Windows: environment variables can be changed by others.
+pub fn system_folder() -> PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    assert!(n > 0 && n < buf.len(), "Windows didn't say where its system folder is");
+    PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+}
+
 pub fn install_update(release: &crate::update::Release) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = me.with_extension("new.exe");

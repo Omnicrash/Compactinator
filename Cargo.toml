@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+# Only for update-test.py, never in a release: see src/update.rs.
+update-test = []
+
 [dependencies]
 ed25519-dalek = "3.0.0"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
