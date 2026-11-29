@@ -10,14 +10,20 @@ VERSION=${1:?usage: ./release.sh <version>}
 MAC=${MAC:-yve@192.168.1.104}
 KEY=${COMPACTINATOR_RELEASE_KEY:-$HOME/.config/compactinator/release-key.pem}
 cd "$(dirname "$0")"
+# A resumed session can lack the Windows folders.
+PATH="$PATH:/mnt/c/Windows/System32/WindowsPowerShell/v1.0"
 [ -f "$KEY" ] || { echo "no release key at $KEY"; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "commit or stash changes first"; exit 1; }
+
+! git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null || { echo "v$VERSION exists already"; exit 1; }
+ssh -o BatchMode=yes -o ConnectTimeout=5 "$MAC" true || { echo "the Mac ($MAC) isn't reachable"; exit 1; }
 
 sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
 rm -rf dist && mkdir dist
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w build.ps1)" -Release | tr -d '\r' | grep -q 'EXIT 0'
-cp target/release/compactinator.exe dist/Compactinator.exe
+# In a folder of its own: the normal exe is locked while the app is open.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w build.ps1)" -Release -TargetDir target\\dist | tr -d '\r' | tee target/release-build.log | tail -1 | grep -qx 'EXIT 0'
+cp target/dist/release/compactinator.exe dist/Compactinator.exe
 
 rsync -a --delete --exclude target --exclude .git --exclude dist --exclude CLAUDE.md ./ "$MAC:Compactinator/"
 ssh "$MAC" 'cd ~/Compactinator && bash macos/bundle.sh && cd target/mac && rm -f Compactinator-mac.zip && ditto -c -k --keepParent Compactinator.app Compactinator-mac.zip'
