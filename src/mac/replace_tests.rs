@@ -40,6 +40,28 @@ impl Sandbox {
         compress(path, &self.scratch, &|_, _| Ok(true), &|| false, hook)
     }
 
+    /// For tests that interfere at `step`. Programs other tests start can hold a file for an
+    /// instant, and then it's rightly left alone before `step`: only that is tried again, and only
+    /// once it's clear that nothing changed.
+    fn compress_reaching(&self, path: &Path, step: Step, hook: &dyn Fn(Step)) -> io::Result<Outcome> {
+        for _ in 0..20 {
+            let before = (std::fs::metadata(path).unwrap().ino(), std::fs::read(path).unwrap());
+            let reached = std::cell::Cell::new(false);
+            let r = self.compress_with(path, &|at| {
+                reached.set(reached.get() || at == step);
+                hook(at);
+            });
+            if reached.get() || !matches!(r, Ok(Outcome::Skipped(Why::InUse))) {
+                return r;
+            }
+            println!("IN USE before {step:?}: {}", path.display());
+            let after = (std::fs::metadata(path).unwrap().ino(), std::fs::read(path).unwrap());
+            assert!(before == after, "left alone, but changed");
+            assert!(self.left_behind().is_empty());
+        }
+        panic!("never got to {step:?}");
+    }
+
     fn left_behind(&self) -> Vec<String> {
         self.scratch.entries().unwrap().iter().map(|n| n.to_string_lossy().into_owned()).collect()
     }
@@ -300,7 +322,7 @@ fn a_folder_swapped_for_a_link_leads_nowhere() {
         let victim = std::fs::metadata(victims.join("f")).unwrap();
         let p = s.file("f");
         let moved = s.root.join("moved");
-        let _ = s.compress_with(&p, &|at| {
+        let _ = s.compress_reaching(&p, step, &|at| {
             if at == step {
                 std::fs::rename(s.root.join("files"), &moved).unwrap();
                 symlink(&victims, s.root.join("files")).unwrap();
@@ -319,7 +341,7 @@ fn a_newer_save_always_wins() {
         // Saved the way most apps do: a new file moved over the old one.
         let s = Sandbox::new(&format!("save-{step:?}"));
         let p = s.file("f");
-        let r = s.compress_with(&p, &|at| {
+        let r = s.compress_reaching(&p, step, &|at| {
             if at == step {
                 std::fs::write(s.path("new"), text("newer")).unwrap();
                 std::fs::rename(s.path("new"), &p).unwrap();
@@ -331,7 +353,7 @@ fn a_newer_save_always_wins() {
         // Written into the file itself.
         let s = Sandbox::new(&format!("write-{step:?}"));
         let p = s.file("f");
-        let r = s.compress_with(&p, &|at| {
+        let r = s.compress_reaching(&p, step, &|at| {
             if at == step {
                 use std::io::Write;
                 std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(b"newer").unwrap();
@@ -343,7 +365,7 @@ fn a_newer_save_always_wins() {
         // Same size, and the modified date put back.
         let s = Sandbox::new(&format!("sneaky-{step:?}"));
         let p = s.file("f");
-        let r = s.compress_with(&p, &|at| {
+        let r = s.compress_reaching(&p, step, &|at| {
             if at == step && step == Step::BeforeCheck {
                 let date = std::fs::metadata(&p).unwrap().modified().unwrap();
                 let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
@@ -359,7 +381,7 @@ fn a_newer_save_always_wins() {
         // Deleted: it has to stay deleted.
         let s = Sandbox::new(&format!("delete-{step:?}"));
         let p = s.file("f");
-        let r = s.compress_with(&p, &|at| {
+        let r = s.compress_reaching(&p, step, &|at| {
             if at == step {
                 std::fs::remove_file(&p).unwrap();
             }
@@ -376,7 +398,7 @@ fn a_write_to_the_swapped_out_original_is_put_back() {
     let p = s.file("f");
     let inode = std::fs::metadata(&p).unwrap().ino();
     let handle = std::cell::RefCell::new(None);
-    let r = s.compress_with(&p, &|at| match at {
+    let r = s.compress_reaching(&p, Step::AfterSwap, &|at| match at {
         Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
         Step::AfterSwap => handle.borrow().as_ref().unwrap().write_all_at(b"CHANGED!", 0).unwrap(),
         _ => {}
@@ -393,7 +415,7 @@ fn a_write_to_the_swapped_out_original_is_put_back() {
 fn a_save_before_the_last_look_prevents_the_swap() {
     let s = Sandbox::new("last-look");
     let p = s.file("f");
-    let r = s.compress_with(&p, &|at| match at {
+    let r = s.compress_reaching(&p, Step::BeforeLastLook, &|at| match at {
         Step::BeforeLastLook => std::fs::write(&p, text("newer")).unwrap(),
         Step::BeforeSwap | Step::AfterSwap => panic!("got to {at:?}"),
         _ => {}
@@ -407,7 +429,7 @@ fn a_save_before_the_last_look_prevents_the_swap() {
 fn a_save_right_before_the_swap_goes_back_at_once() {
     let s = Sandbox::new("at-once");
     let p = s.file("f");
-    let r = s.compress_with(&p, &|at| match at {
+    let r = s.compress_reaching(&p, Step::BeforeSwap, &|at| match at {
         Step::BeforeSwap => std::fs::write(&p, text("newer")).unwrap(),
         Step::AfterUseCheck => panic!("only noticed after the in-use check"),
         _ => {}
@@ -426,7 +448,7 @@ fn a_save_while_the_original_goes_back_stays_in_place() {
         let p = s.file("f");
         let handle = std::cell::RefCell::new(None);
         let child = std::cell::RefCell::new(None);
-        let r = s.compress_with(&p, &|at| match at {
+        let r = s.compress_reaching(&p, Step::BeforePutBack, &|at| match at {
             Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
             Step::AfterSwap => handle.borrow_mut().take().unwrap().write_all_at(b"HANDLE!!", 0).unwrap(),
             Step::BeforePutBack => match how {
@@ -465,7 +487,7 @@ fn a_reader_while_the_original_goes_back_leaves_nothing() {
     let p = s.file("f");
     let handle = std::cell::RefCell::new(None);
     let child = std::cell::RefCell::new(None);
-    let r = s.compress_with(&p, &|at| match at {
+    let r = s.compress_reaching(&p, Step::BeforePutBack, &|at| match at {
         Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
         Step::AfterSwap => handle.borrow_mut().take().unwrap().write_all_at(b"HANDLE!!", 0).unwrap(),
         Step::BeforePutBack => {
@@ -487,7 +509,7 @@ fn a_write_between_the_last_two_checks_is_put_back() {
     let s = Sandbox::new("last-write");
     let p = s.file("f");
     let handle = std::cell::RefCell::new(None);
-    let r = s.compress_with(&p, &|at| match at {
+    let r = s.compress_reaching(&p, Step::AfterUseCheck, &|at| match at {
         Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
         Step::AfterUseCheck => handle.borrow_mut().take().unwrap().write_all_at(b"CHANGED!", 0).unwrap(),
         _ => {}
@@ -519,7 +541,7 @@ fn a_permission_change_after_the_swap_is_put_back() {
     let s = Sandbox::new("late-chmod");
     let p = s.file("f");
     let handle = File::open(&p).unwrap();
-    let r = s.compress_with(&p, &|at| {
+    let r = s.compress_reaching(&p, Step::AfterSwap, &|at| {
         if at == Step::AfterSwap {
             handle.set_permissions(std::fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -534,7 +556,7 @@ fn two_changes_at_once_lose_nothing() {
     let s = Sandbox::new("both");
     let p = s.file("f");
     let handle = std::cell::RefCell::new(None);
-    let r = s.compress_with(&p, &|at| match at {
+    let r = s.compress_reaching(&p, Step::AfterSwap, &|at| match at {
         Step::BeforeSwap => *handle.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(&p).unwrap()),
         Step::AfterSwap => {
             handle.borrow().as_ref().unwrap().write_all_at(b"HANDLE!!", 0).unwrap();
